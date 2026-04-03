@@ -14,6 +14,7 @@ import {
 import { Bar, Doughnut, Line } from 'react-chartjs-2';
 import { BrowserRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import './App.css';
+import { AssistantPanel } from './components/AssistantPanel';
 import { api, getErrorMessage, setAuthToken } from './api.ts';
 import {
   AIInsight,
@@ -53,7 +54,7 @@ const STORAGE_REFRESH = 'ndl_refresh_token';
 const OAUTH_BACKEND = process.env.REACT_APP_BACKEND_URL || 'http://localhost:3001';
 
 type Nullable<T> = T | null;
-type TabKey = 'dashboard' | 'health' | 'analytics' | 'insights' | 'nutrition';
+type TabKey = 'dashboard' | 'health' | 'analytics' | 'insights' | 'nutrition' | 'assistant';
 
 const navItems: Array<{ key: TabKey; label: string; icon: string }> = [
   { key: 'dashboard', label: 'Dashboard', icon: '📊' },
@@ -61,6 +62,7 @@ const navItems: Array<{ key: TabKey; label: string; icon: string }> = [
   { key: 'analytics', label: 'Analytics', icon: '📈' },
   { key: 'insights', label: 'AI Insights', icon: '🤖' },
   { key: 'nutrition', label: 'Nutrition Planner', icon: '🍽️' },
+  { key: 'assistant', label: 'Assistant', icon: '💬' },
 ];
 
 const defaultProfile: HealthProfile = {
@@ -2828,6 +2830,7 @@ function MainApp() {
         {error && <div className="top-alert error">{error} <button type="button" className="close-btn" onClick={() => setError('')}>✕</button></div>}
         {message && <div className="top-alert success">{message} <button type="button" className="close-btn" onClick={() => setMessage('')}>✕</button></div>}
 
+        {activeTab === 'assistant' && <AssistantPanel />}
         {activeTab === 'dashboard' && renderDashboard()}
         {activeTab === 'health' && renderHealth()}
         {activeTab === 'analytics' && renderAnalytics()}

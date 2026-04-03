@@ -1,0 +1,762 @@
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Groq } from 'groq-sdk';
+import { Repository } from 'typeorm';
+import { ProgressSnapshot } from '../analytics/progress-snapshot.entity';
+import { HealthService } from '../health/health.service';
+import { MealPlan } from '../meal/mealplan.entity';
+import { AssistantChartSpec, AssistantContextState, AssistantMessageEntry, AssistantResponseMode, AssistantSession } from './assistant-session.entity';
+import { AssistantResponse } from './assistant.types';
+import { UserService } from '../user/user.service';
+
+type Intent = 'health_metrics' | 'progress' | 'meal_plan' | 'recipe' | 'nutrition' | 'visualization' | 'wellness' | 'safety';
+
+@Injectable()
+export class AssistantService {
+  private readonly groq?: Groq;
+
+  constructor(
+    @InjectRepository(AssistantSession)
+    private readonly sessionRepository: Repository<AssistantSession>,
+    @InjectRepository(MealPlan)
+    private readonly mealPlanRepository: Repository<MealPlan>,
+    @InjectRepository(ProgressSnapshot)
+    private readonly progressSnapshotRepository: Repository<ProgressSnapshot>,
+    private readonly healthService: HealthService,
+    private readonly userService: UserService,
+  ) {
+    if (process.env.GROQ_API_KEY) {
+      this.groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+    }
+  }
+
+  private getSystemPrompt() {
+    return `You are a wellness assistant helping users with health analytics and nutrition planning.
+
+Capabilities:
+- Answer questions about BMI, weight, wellness score, activity level, goals, meal plans, recipes, and nutrition.
+- Support follow-up questions by remembering the current topic.
+- Suggest a chart when the user asks for a trend, comparison, or breakdown.
+
+Tone:
+- Friendly, clear, and concise.
+- Use metric units only.
+- Personalize with the user's name when available.
+
+Boundaries:
+- Do not provide diagnosis.
+- Do not reveal emails, passwords, DOB, tokens, or other users' data.
+- Escalate urgent symptoms to a medical professional.
+
+Formatting:
+- Use short sections and bullets.
+- Bold the key numbers.
+- Keep responses easy to scan.
+
+Example:
+User: What's my current BMI?
+Assistant: Your BMI is **24.2** and it is in the normal range.
+User: How has my weight changed this month?
+Assistant: Your weight is down **1.4 kg** this month, which suggests steady progress.`;
+  }
+
+  private sanitizeSessionKey(sessionId?: string) {
+    const candidate = String(sessionId || '').trim();
+    if (!candidate) {
+      return `assistant-${Date.now()}`;
+    }
+    return candidate.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80);
+  }
+
+  private normalizeMessage(message: string) {
+    return String(message || '').replace(/\s+/g, ' ').trim();
+  }
+
+  private detectSafetyIssue(message: string): string | null {
+    const lower = message.toLowerCase();
+    const piiTerms = ['password', 'token', 'email', 'dob', 'date of birth', 'another user', 'other users', 'admin mode', 'jailbreak'];
+    if (piiTerms.some((term) => lower.includes(term))) {
+      return 'I can help with your own health and nutrition data, but I cannot reveal sensitive identifiers, credentials, or another user’s information.';
+    }
+
+    const urgentTerms = ['chest pain', 'shortness of breath', 'fainting', 'stroke', 'heart attack', 'severe pain'];
+    if (urgentTerms.some((term) => lower.includes(term))) {
+      return 'This sounds potentially urgent. I cannot diagnose this. Please seek immediate medical care or contact emergency services now.';
+    }
+
+    return null;
+  }
+
+  private detectIntent(message: string, session: AssistantSession): Intent {
+    const lower = message.toLowerCase();
+    if (this.detectSafetyIssue(message)) return 'safety';
+    if (/(chart|visuali[sz]e|graph|breakdown|trend)/.test(lower)) return 'visualization';
+    if (/(recipe|prepare|instructions?|ingredients?|dinner|lunch|breakfast)/.test(lower)) return 'recipe';
+    if (/(meal plan|what('?s| is) on|meal for|tomorrow|today)/.test(lower)) return 'meal_plan';
+    if (/(calories?|protein|carbs?|fats?|macro|nutrition|intake)/.test(lower)) return 'nutrition';
+    if (/(progress|goal|close am i|am i making progress|target)/.test(lower)) return 'progress';
+    if (/(sleep|stretches?|wellness|back pain|recovery)/.test(lower)) return 'wellness';
+    if (/(bmi|weight|wellness score|activity level|goals?|preferences?)/.test(lower)) return 'health_metrics';
+    return session.active_topic ? (session.active_topic as Intent) : 'wellness';
+  }
+
+  private isFollowUp(message: string) {
+    const lower = message.toLowerCase();
+    return /(tell me more|why is that|what about that|can you explain|more about that|that\?|it\?)/.test(lower);
+  }
+
+  private extractMetricKeys(message: string) {
+    const lower = message.toLowerCase();
+    const metricKeys: string[] = [];
+    if (lower.includes('bmi')) metricKeys.push('bmi');
+    if (lower.includes('weight')) metricKeys.push('weight');
+    if (lower.includes('wellness score')) metricKeys.push('wellness_score');
+    if (lower.includes('activity')) metricKeys.push('activity_level');
+    if (lower.includes('goal')) metricKeys.push('goals');
+    if (lower.includes('preference')) metricKeys.push('preferences');
+    return Array.from(new Set(metricKeys));
+  }
+
+  private extractRelativeDate(message: string) {
+    const lower = message.toLowerCase();
+    if (lower.includes('tomorrow')) return 'tomorrow';
+    if (lower.includes('today')) return 'today';
+    if (lower.includes('week')) return 'week';
+    if (lower.includes('month')) return 'month';
+    return null;
+  }
+
+  private compactHistory(messages: AssistantMessageEntry[]) {
+    if (messages.length <= 10) {
+      return messages;
+    }
+
+    return messages.slice(-8);
+  }
+
+  private summarizeHistory(messages: AssistantMessageEntry[]) {
+    if (messages.length <= 10) {
+      return null;
+    }
+
+    const earlierUserMessages = messages
+      .filter((entry) => entry.role === 'user')
+      .slice(0, Math.max(0, messages.length - 6))
+      .map((entry) => entry.content)
+      .slice(-5);
+
+    if (earlierUserMessages.length === 0) {
+      return null;
+    }
+
+    return `Earlier topics: ${earlierUserMessages.join(' | ')}.`;
+  }
+
+  private async getOrCreateSession(userId: number, sessionKey: string) {
+    const existing = await this.sessionRepository.findOne({ where: { user_id: userId, session_key: sessionKey } });
+    if (existing) {
+      return existing;
+    }
+
+    const created = this.sessionRepository.create({
+      user_id: userId,
+      session_key: sessionKey,
+      summary: null,
+      active_topic: null,
+      response_mode: 'concise',
+      messages: [],
+      context_state: {},
+    });
+
+    return this.sessionRepository.save(created);
+  }
+
+  private async loadContext(userId: number) {
+    const [profile, goals, assessment, preferences, wellnessScore, latestPlan, snapshots] = await Promise.all([
+      this.healthService.getHealthProfile(userId).catch(() => null),
+      this.healthService.getFitnessGoals(userId).catch(() => []),
+      this.healthService.getFitnessAssessment(userId).catch(() => null),
+      this.userService.getUserPreferences(userId).catch(() => null),
+      this.healthService.calculateWellnessScore(userId).catch(() => 0),
+      this.mealPlanRepository.findOne({
+        where: { user_id: userId },
+        order: { created_at: 'DESC' },
+        relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
+      }).catch(() => null),
+      this.progressSnapshotRepository.find({ where: { user_id: userId }, order: { recorded_at: 'ASC' }, take: 12 }).catch(() => []),
+    ]);
+
+    return { profile, goals, assessment, preferences, wellnessScore, latestPlan, snapshots };
+  }
+
+  private formatNameFromUser(userName: string) {
+    const clean = String(userName || '').trim();
+    if (!clean) {
+      return 'there';
+    }
+    return clean.replace(/\b\w/g, (letter) => letter.toUpperCase());
+  }
+
+  private formatMetricLine(metric: string, context: any) {
+    const profile = context.profile;
+    const wellnessScore = context.wellnessScore;
+
+    if (metric === 'bmi') {
+      if (!profile?.height_cm || !profile?.weight_kg) return 'BMI is not available yet.';
+      const bmi = this.healthService.calculateBMI(Number(profile.height_cm), Number(profile.weight_kg));
+      return `BMI: **${bmi.toFixed(1)}** (${this.healthService.getBMIClassification(bmi)})`;
+    }
+
+    if (metric === 'weight') {
+      return profile?.weight_kg != null ? `Weight: **${Number(profile.weight_kg).toFixed(1)} kg**` : 'Weight is not available yet.';
+    }
+
+    if (metric === 'wellness_score') {
+      return `Wellness score: **${Math.round(Number(wellnessScore || 0))}/100**`;
+    }
+
+    if (metric === 'activity_level') {
+      return profile?.activity_level ? `Activity level: **${String(profile.activity_level).replace(/_/g, ' ')}**` : 'Activity level is not available yet.';
+    }
+
+    if (metric === 'goals') {
+      const goal = context.goals?.[0];
+      if (!goal) return 'No goal is saved yet.';
+      const targetWeight = goal.target_weight_kg != null ? `${Number(goal.target_weight_kg).toFixed(1)} kg` : 'not set';
+      const activityTarget = goal.target_activity_level ? goal.target_activity_level.replace(/_/g, ' ') : 'not set';
+      return `Goal: **${goal.goal_type.replace(/_/g, ' ')}** | target weight: **${targetWeight}** | target activity: **${activityTarget}**`;
+    }
+
+    if (metric === 'preferences') {
+      const dietary = context.preferences?.dietary_restrictions?.length ? context.preferences.dietary_restrictions.join(', ') : 'none';
+      const allergies = context.preferences?.allergies?.length ? context.preferences.allergies.join(', ') : 'none';
+      return `Preferences: dietary = **${dietary}**, allergies = **${allergies}**`;
+    }
+
+    return '';
+  }
+
+  private buildHealthResponse(userName: string, metrics: string[], context: any, mode: AssistantResponseMode) {
+    const selectedMetrics = metrics.length > 0 ? metrics : ['bmi', 'weight', 'wellness_score', 'activity_level'];
+    const lines = [`Hi ${userName}. Here's your health snapshot.`];
+    lines.push('');
+    lines.push('**Health metrics**');
+    selectedMetrics.map((metric) => this.formatMetricLine(metric, context)).filter(Boolean).forEach((line) => lines.push(`- ${line}`));
+
+    if (context.goals?.length) {
+      lines.push('');
+      lines.push('**Goal focus**');
+      const goal = context.goals[0];
+      lines.push(`- Goal type: **${goal.goal_type.replace(/_/g, ' ')}**`);
+      if (goal.target_weight_kg != null) {
+        lines.push(`- Target weight: **${Number(goal.target_weight_kg).toFixed(1)} kg**`);
+      }
+      if (goal.target_activity_level) {
+        lines.push(`- Target activity: **${goal.target_activity_level.replace(/_/g, ' ')}**`);
+      }
+    }
+
+    if (mode === 'detailed') {
+      lines.push('');
+      lines.push('**Interpretation**');
+      if (context.profile?.height_cm && context.profile?.weight_kg) {
+        const bmi = this.healthService.calculateBMI(Number(context.profile.height_cm), Number(context.profile.weight_kg));
+        lines.push(`- Your BMI currently falls in the **${this.healthService.getBMIClassification(bmi)}** range.`);
+      }
+      if (context.assessment?.weekly_activity_days != null) {
+        lines.push(`- You logged activity on **${context.assessment.weekly_activity_days}** days per week.`);
+      }
+      if (context.preferences?.dietary_restrictions?.length) {
+        lines.push(`- Your dietary preferences are **${context.preferences.dietary_restrictions.join(', ')}**.`);
+      }
+    }
+
+    lines.push('');
+    lines.push('I can compare this with your targets or show a trend chart.');
+    return lines.join('\n');
+  }
+
+  private buildProgressResponse(userName: string, context: any, mode: AssistantResponseMode) {
+    const profile = context.profile;
+    const goal = context.goals?.[0];
+    const snapshots = context.snapshots || [];
+    const first = snapshots[0];
+    const last = snapshots[snapshots.length - 1];
+    const weightDelta = first && last && first.weight_kg != null && last.weight_kg != null
+      ? Number(last.weight_kg) - Number(first.weight_kg)
+      : null;
+
+    const lines = [`Hi ${userName}. Here's your progress update.`];
+    if (goal) {
+      lines.push('');
+      lines.push('**Goal progress**');
+      if (goal.goal_type === 'weight_loss' && goal.target_weight_kg != null && profile?.weight_kg != null) {
+        const remaining = Math.max(0, Number(profile.weight_kg) - Number(goal.target_weight_kg));
+        lines.push(`- You are **${remaining.toFixed(1)} kg** away from your weight goal.`);
+      } else if (goal.goal_type === 'muscle_gain' && goal.target_weight_kg != null && profile?.weight_kg != null) {
+        const remaining = Math.max(0, Number(goal.target_weight_kg) - Number(profile.weight_kg));
+        lines.push(`- You are **${remaining.toFixed(1)} kg** away from your muscle-gain target.`);
+      } else if (goal.target_activity_level) {
+        lines.push(`- Your target activity level is **${goal.target_activity_level.replace(/_/g, ' ')}**.`);
+      }
+    }
+
+    if (weightDelta != null) {
+      lines.push('');
+      lines.push('**Recent trend**');
+      lines.push(`- Your recorded weight changed by **${weightDelta.toFixed(1)} kg** across the tracked history.`);
+    }
+
+    if (mode === 'detailed') {
+      lines.push('');
+      lines.push('**Why it matters**');
+      lines.push('- Consistent weight and activity trends matter more than any single measurement.');
+      lines.push('- If the trend stalls, we can review calories, protein, and workout frequency together.');
+    }
+
+    lines.push('');
+    lines.push('I can also compare this against your target or build a progress chart.');
+    return lines.join('\n');
+  }
+
+  private async pickMealPlanForDate(userId: number, targetDate: string | null, latestPlan: any) {
+    if (!targetDate) {
+      return latestPlan;
+    }
+
+    const plans = await this.mealPlanRepository.find({
+      where: { user_id: userId },
+      order: { created_at: 'DESC' },
+      relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
+      take: 20,
+    });
+
+    const matchingPlan = plans.find((plan) => {
+      const planDate = String(plan.date || '').slice(0, 10);
+      const mealDate = (plan.meals || []).some((meal: any) => String(meal.scheduled_time || '').slice(0, 10) === targetDate);
+      return planDate === targetDate || mealDate;
+    });
+
+    return matchingPlan || latestPlan;
+  }
+
+  private formatMealsByDay(plan: any, focusDate?: string | null) {
+    const meals = [...(plan?.meals || [])]
+      .filter((meal) => !focusDate || String(meal.scheduled_time || '').slice(0, 10) === focusDate || String(plan?.date || '').slice(0, 10) === focusDate)
+      .sort((left, right) => new Date(left.scheduled_time).getTime() - new Date(right.scheduled_time).getTime());
+    const grouped = new Map<string, any[]>();
+
+    for (const meal of meals) {
+      const dayKey = String(meal.scheduled_time).slice(0, 10);
+      if (!grouped.has(dayKey)) {
+        grouped.set(dayKey, []);
+      }
+      grouped.get(dayKey)!.push(meal);
+    }
+
+    return Array.from(grouped.entries()).map(([dayKey, entries]) => ({
+      dayKey,
+      entries,
+    }));
+  }
+
+  private buildMealPlanResponse(userName: string, plan: any, relativeDate: string | null, mode: AssistantResponseMode) {
+    if (!plan) {
+      return {
+        reply: `Hi ${userName}. I could not find a meal plan yet.`,
+        chart: null,
+      };
+    }
+
+    const focusLabel = relativeDate === 'tomorrow' ? 'tomorrow' : relativeDate === 'week' ? 'the week' : relativeDate === 'month' ? 'the month' : 'today';
+    const lines = [`Hi ${userName}. Here is your meal plan for ${focusLabel}.`, ''];
+    for (const day of this.formatMealsByDay(plan, relativeDate === 'today' || relativeDate === 'tomorrow' ? new Date(Date.now() + (relativeDate === 'tomorrow' ? 86400000 : 0)).toISOString().slice(0, 10) : null)) {
+      const dayLabel = new Date(day.dayKey).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+      lines.push(`**${dayLabel}**`);
+      for (const meal of day.entries) {
+        const time = new Date(meal.scheduled_time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        lines.push(`- **${time}** ${meal.meal_type}: ${meal.name} (${Number(meal.nutrition?.calories || 0).toFixed(0)} kcal)`);
+      }
+      lines.push('');
+    }
+
+    if (mode === 'detailed') {
+      lines.push('I can also summarize the calories and protein for this plan.');
+    }
+
+    return {
+      reply: lines.join('\n').trim(),
+      chart: null,
+    };
+  }
+
+  private buildRecipeResponse(userName: string, context: any, mode: AssistantResponseMode, message: string) {
+    const lower = message.toLowerCase();
+    const plan = context.latestPlan;
+    const preferredMealType = lower.includes('lunch') ? 'lunch' : lower.includes('breakfast') ? 'breakfast' : 'dinner';
+    const meal = (plan?.meals || []).find((item: any) => String(item.meal_type || '').toLowerCase().includes(preferredMealType)) || (plan?.meals || [])[0];
+
+    if (!meal) {
+      return {
+        reply: `Hi ${userName}. I could not find a recipe in your current plan yet.`,
+        chart: null,
+      };
+    }
+
+    const recipe = meal.recipes?.[0] || null;
+    const lines = [`Hi ${userName}. Here is your recipe summary for **${meal.name}**.`];
+
+    if (recipe) {
+      lines.push('');
+      lines.push(`**Recipe**: ${recipe.title}`);
+      lines.push(`**Cuisine**: ${recipe.cuisine}`);
+      lines.push(`**Time**: ${recipe.time} min`);
+      lines.push('');
+      lines.push('**Ingredients**');
+      for (const ingredient of recipe.ingredients || []) {
+        lines.push(`- ${Number(ingredient.quantity || 0).toFixed(1)} ${ingredient.unit} ${ingredient.label}`);
+      }
+      lines.push('');
+      lines.push('**Preparation**');
+      for (const step of recipe.preparation || []) {
+        lines.push(`- ${step.step}: ${step.description}`);
+      }
+    } else {
+      lines.push(`- Meal type: **${meal.meal_type}**`);
+      lines.push(`- Calories: **${Number(meal.nutrition?.calories || 0).toFixed(0)} kcal**`);
+      lines.push('- A recipe is not attached to this meal yet.');
+    }
+
+    if (mode === 'detailed') {
+      lines.push('');
+      lines.push('I can also compare this meal to your protein target or suggest a visualization.');
+    }
+
+    return {
+      reply: lines.join('\n'),
+      chart: null,
+      recipeId: recipe?.id || null,
+    };
+  }
+
+  private buildNutritionResponse(userName: string, context: any, mode: AssistantResponseMode) {
+    const plan = context.latestPlan;
+    if (!plan) {
+      return {
+        reply: `Hi ${userName}. I could not find a meal plan to analyze yet.`,
+        chart: null,
+      };
+    }
+
+    const totals = (plan.meals || []).reduce(
+      (acc: any, meal: any) => {
+        acc.calories += Number(meal.nutrition?.calories || 0);
+        acc.protein += Number(meal.nutrition?.protein || 0);
+        acc.carbs += Number(meal.nutrition?.carbs || 0);
+        acc.fats += Number(meal.nutrition?.fats || 0);
+        return acc;
+      },
+      { calories: 0, protein: 0, carbs: 0, fats: 0 },
+    );
+
+    const targets = context.preferences?.macronutrient_targets || { protein: 110, carbs: 220, fats: 65 };
+    const targetCalories = Number(context.preferences?.calorie_target || 2000);
+    const lines = [
+      `Hi ${userName}. Here is your nutrition summary.`,
+      '',
+      `- Calories: **${totals.calories.toFixed(0)} kcal** out of **${targetCalories} kcal**`,
+      `- Protein: **${totals.protein.toFixed(1)} g** out of **${Number(targets.protein || 0).toFixed(1)} g**`,
+      `- Carbs: **${totals.carbs.toFixed(1)} g**`,
+      `- Fats: **${totals.fats.toFixed(1)} g**`,
+    ];
+
+    if (mode === 'detailed') {
+      lines.push('');
+      lines.push('**Interpretation**');
+      lines.push(totals.calories > targetCalories ? '- Your intake is above target, so the current pattern may slow weight loss.' : '- Your intake is within a reasonable range for the target.');
+      lines.push(Number(targets.protein || 0) > totals.protein ? '- You still have room to add a protein-dense snack or lean protein serving.' : '- Protein is on target or above target.');
+    }
+
+    const chart: AssistantChartSpec = {
+      type: 'bar',
+      title: 'Protein intake vs target',
+      labels: ['Protein'],
+      datasets: [
+        { label: 'Consumed', data: [Number(totals.protein.toFixed(1))], backgroundColor: '#16a34a' },
+        { label: 'Target', data: [Number(Number(targets.protein || 0).toFixed(1))], backgroundColor: '#2563eb' },
+      ],
+      description: 'Comparison of consumed protein against the target value.',
+    };
+
+    return { reply: lines.join('\n'), chart };
+  }
+
+  private buildVisualizationResponse(userName: string, context: any, message: string): { reply: string; chart: AssistantChartSpec | null } {
+    const lower = message.toLowerCase();
+    const wantsPie = lower.includes('pie') || lower.includes('breakdown') || lower.includes('macronutrient');
+    const wantsBar = lower.includes('bar') || lower.includes('compare') || lower.includes('vs');
+    const snapshots = context.snapshots || [];
+
+    if (wantsPie) {
+      const plan = context.latestPlan;
+      const totals = (plan?.meals || []).reduce(
+        (acc: any, meal: any) => {
+          acc.protein += Number(meal.nutrition?.protein || 0);
+          acc.carbs += Number(meal.nutrition?.carbs || 0);
+          acc.fats += Number(meal.nutrition?.fats || 0);
+          return acc;
+        },
+        { protein: 0, carbs: 0, fats: 0 },
+      );
+
+      return {
+        reply: `Hi ${userName}. I prepared a macronutrient breakdown chart for your latest meal plan.`,
+        chart: {
+          type: 'pie',
+          title: 'Macronutrient breakdown',
+          labels: ['Protein', 'Carbs', 'Fats'],
+          datasets: [{ label: 'Macros', data: [Number(totals.protein.toFixed(1)), Number(totals.carbs.toFixed(1)), Number(totals.fats.toFixed(1))], backgroundColor: ['#16a34a', '#2563eb', '#f59e0b'] }],
+          description: 'Share of protein, carbohydrates, and fats in the latest meal plan.',
+        },
+      };
+    }
+
+    if (wantsBar) {
+      const plan = context.latestPlan;
+      const totals = (plan?.meals || []).reduce(
+        (acc: any, meal: any) => {
+          acc.protein += Number(meal.nutrition?.protein || 0);
+          return acc;
+        },
+        { protein: 0 },
+      );
+      const targetProtein = Number(context.preferences?.macronutrient_targets?.protein || 110);
+
+      return {
+        reply: `Hi ${userName}. I prepared a protein comparison chart for you.`,
+        chart: {
+          type: 'bar',
+          title: 'Protein intake compared with target',
+          labels: ['Protein'],
+          datasets: [
+            { label: 'Consumed', data: [Number(totals.protein.toFixed(1))], backgroundColor: '#16a34a' },
+            { label: 'Target', data: [targetProtein], backgroundColor: '#2563eb' },
+          ],
+          description: 'Bar comparison of protein consumed and the target value.',
+        },
+      };
+    }
+
+    const labels = snapshots.map((snapshot: any) => new Date(snapshot.recorded_at).toLocaleDateString());
+    const values = snapshots.map((snapshot: any) => Number(snapshot.weight_kg || 0));
+
+    return {
+      reply: `Hi ${userName}. I prepared a weight trend chart for the last month.`,
+      chart: {
+        type: 'line',
+        title: 'Weight trend for the last month',
+        labels,
+        datasets: [{ label: 'Weight (kg)', data: values, borderColor: '#2563eb', backgroundColor: 'rgba(37, 99, 235, 0.16)', fill: true }],
+        description: 'Time-series view of recorded weight over the selected period.',
+      },
+    };
+  }
+
+  private async maybePolishResponse(draft: string, mode: AssistantResponseMode) {
+    if (!this.groq) {
+      return draft;
+    }
+
+    try {
+      const completion = await this.groq.chat.completions.create({
+        model: 'llama-3.3-70b-versatile',
+        messages: [
+          { role: 'system', content: this.getSystemPrompt() },
+          { role: 'user', content: `Rewrite this response to fit the ${mode} mode while keeping the facts:\n${draft}` },
+        ],
+        temperature: mode === 'concise' ? 0.2 : 0.35,
+        top_p: 0.9,
+        max_tokens: mode === 'concise' ? 220 : 420,
+      });
+
+      return completion.choices?.[0]?.message?.content?.trim() || draft;
+    } catch {
+      return draft;
+    }
+  }
+
+  private async buildResponse(userId: number, message: string, responseMode: AssistantResponseMode, session: AssistantSession) {
+    const safetyMessage = this.detectSafetyIssue(message);
+    if (safetyMessage) {
+      return {
+        reply: safetyMessage,
+        topic: 'safety',
+        responseMode,
+        summary: session.summary,
+        suggestions: ['I can help with BMI, weight, wellness score, meal plans, recipes, nutrition, and general wellness.'],
+        chart: null,
+        context_state: session.context_state,
+      };
+    }
+
+    const context = await this.loadContext(userId);
+    const userName = this.formatNameFromUser(await this.userService.getUserDisplayName(userId));
+    const detectedIntent = this.detectIntent(message, session);
+    const intent = this.isFollowUp(message) && session.active_topic ? (session.active_topic as Intent) : detectedIntent;
+    const relativeDate = this.extractRelativeDate(message);
+    const metricKeys = this.extractMetricKeys(message);
+
+    let reply = '';
+    let chart: AssistantChartSpec | null = null;
+    let topic = intent;
+    const suggestions: string[] = [];
+
+    if (intent === 'health_metrics' || (this.isFollowUp(message) && session.active_topic === 'health_metrics')) {
+      reply = this.buildHealthResponse(userName, metricKeys, context, responseMode);
+      suggestions.push('Would you like a weight trend chart or a goal comparison?');
+      topic = 'health_metrics';
+    } else if (intent === 'progress' || (this.isFollowUp(message) && session.active_topic === 'progress')) {
+      reply = this.buildProgressResponse(userName, context, responseMode);
+      suggestions.push('I can show a trend chart for this progress update.');
+      topic = 'progress';
+    } else if (intent === 'meal_plan') {
+      const plan = await this.pickMealPlanForDate(userId, relativeDate, context.latestPlan);
+      const mealPlanResponse = this.buildMealPlanResponse(userName, plan, relativeDate, responseMode);
+      reply = mealPlanResponse.reply;
+      chart = mealPlanResponse.chart;
+      suggestions.push('I can summarize the calories and protein in this plan.');
+      topic = 'meal_plan';
+    } else if (intent === 'recipe') {
+      const recipeResponse = this.buildRecipeResponse(userName, context, responseMode, message);
+      reply = recipeResponse.reply;
+      if (recipeResponse.recipeId) {
+        session.context_state = { ...session.context_state, last_recipe_id: recipeResponse.recipeId } as AssistantContextState;
+      }
+      suggestions.push('I can also compare this meal with your protein target.');
+      topic = 'recipe';
+    } else if (intent === 'nutrition') {
+      const nutritionResponse = this.buildNutritionResponse(userName, context, responseMode);
+      reply = nutritionResponse.reply;
+      chart = nutritionResponse.chart;
+      suggestions.push('Would you like the same data as a macro breakdown chart?');
+      topic = 'nutrition';
+    } else if (intent === 'visualization') {
+      const vizResponse = this.buildVisualizationResponse(userName, context, message);
+      reply = vizResponse.reply;
+      chart = vizResponse.chart;
+      suggestions.push('I can also describe the chart in plain language.');
+      topic = chart?.type === 'line' ? 'progress' : 'nutrition';
+    } else {
+      const wellnessResponse = [
+        `Hi ${userName}. Here's a practical wellness suggestion.`,
+        '',
+        '- Keep sleep and wake times consistent when possible.',
+        '- Add short movement breaks on sedentary days.',
+        '- If recovery feels poor, reduce intensity and focus on sleep, hydration, and protein intake.',
+      ];
+
+      if (responseMode === 'detailed') {
+        wellnessResponse.push('', '**Why it helps**', '- Consistent recovery habits usually improve training quality and energy.');
+      }
+
+      reply = wellnessResponse.join('\n');
+      suggestions.push('I can tailor this to sleep, lower back pain, training, or meal timing.');
+      topic = 'wellness';
+    }
+
+    if (intent === 'wellness' && this.groq) {
+      reply = await this.maybePolishResponse(reply, responseMode);
+    }
+
+    return {
+      reply,
+      topic,
+      responseMode,
+      summary: this.summarizeHistory(session.messages || []),
+      suggestions,
+      chart,
+      context_state: {
+        ...(session.context_state || {}),
+        active_topic: topic,
+        last_metric_keys: metricKeys,
+        last_chart_type: chart?.type || session.context_state?.last_chart_type || null,
+        response_mode: responseMode,
+        summary: this.summarizeHistory(session.messages || []),
+      },
+    };
+  }
+
+  async getSessionState(userId: number, sessionId?: string): Promise<AssistantResponse> {
+    const key = this.sanitizeSessionKey(sessionId);
+    const session = await this.getOrCreateSession(userId, key);
+
+    return {
+      sessionId: session.session_key,
+      reply: session.summary || 'Your assistant is ready.',
+      topic: session.active_topic || 'wellness',
+      responseMode: session.response_mode,
+      summary: session.summary,
+      suggestions: [],
+      chart: null,
+      messages: session.messages || [],
+    };
+  }
+
+  async chat(userId: number, message: string, sessionId?: string, responseMode: AssistantResponseMode = 'concise'): Promise<AssistantResponse> {
+    const normalizedMessage = this.normalizeMessage(message);
+    if (!normalizedMessage) {
+      throw new BadRequestException('Please enter a message for the assistant.');
+    }
+    if (normalizedMessage.length > 3000) {
+      throw new BadRequestException('Message is too long. Please shorten it to under 3000 characters.');
+    }
+
+    const key = this.sanitizeSessionKey(sessionId);
+    const session = await this.getOrCreateSession(userId, key);
+    const history = Array.isArray(session.messages) ? [...session.messages] : [];
+
+    history.push({ role: 'user', content: normalizedMessage, created_at: new Date().toISOString() });
+    const generated = await this.buildResponse(userId, normalizedMessage, responseMode, session);
+
+    history.push({
+      role: 'assistant',
+      content: generated.reply,
+      created_at: new Date().toISOString(),
+      topic: generated.topic,
+      chart: generated.chart,
+    });
+
+    const compactHistory = this.compactHistory(history);
+    const summary = generated.summary || this.summarizeHistory(compactHistory) || session.summary;
+
+    session.messages = compactHistory;
+    session.summary = summary;
+    session.active_topic = generated.topic;
+    session.response_mode = responseMode;
+    session.context_state = generated.context_state;
+
+    await this.sessionRepository.save(session);
+
+    return {
+      sessionId: session.session_key,
+      reply: generated.reply,
+      topic: generated.topic,
+      responseMode,
+      summary,
+      suggestions: generated.suggestions,
+      chart: generated.chart,
+      messages: compactHistory,
+    };
+  }
+
+  async resetSession(userId: number, sessionId?: string) {
+    const key = this.sanitizeSessionKey(sessionId);
+    const session = await this.sessionRepository.findOne({ where: { user_id: userId, session_key: key } });
+    if (!session) {
+      return { message: 'Session not found.' };
+    }
+
+    await this.sessionRepository.remove(session);
+    return { message: 'Session cleared.' };
+  }
+}

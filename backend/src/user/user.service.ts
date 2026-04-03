@@ -95,6 +95,23 @@ export class UserService {
     });
   }
 
+  async getUserDisplayName(userId: number): Promise<string> {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user) {
+      return 'there';
+    }
+
+    const explicitName = String((user as User & { display_name?: string | null }).display_name || '').trim();
+    if (explicitName) {
+      return explicitName;
+    }
+
+    const emailPrefix = String(user.email || '').split('@')[0] || 'there';
+    return emailPrefix
+      .replace(/[._-]+/g, ' ')
+      .replace(/\b\w/g, (letter) => letter.toUpperCase());
+  }
+
   async exportUserData(userId: number): Promise<any> {
     const user = await this.userRepository.findOne({ where: { id: userId } });
     if (!user) {

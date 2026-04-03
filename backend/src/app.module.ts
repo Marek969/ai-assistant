@@ -11,6 +11,7 @@ import { HealthModule } from './health/health.module';
 import { UserModule } from './user/user.module';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { AiModule } from './ai/ai.module';
+import { AssistantModule } from './assistant/assistant.module';
 import { RecipeModule } from './recipe/recipe.module';
 import { MealModule } from './meal/meal.module';
 
@@ -52,6 +53,7 @@ import { MealModule } from './meal/meal.module';
     UserModule,
     AnalyticsModule,
     AiModule,
+    AssistantModule,
     RecipeModule,
     MealModule,
   ],

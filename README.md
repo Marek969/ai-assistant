@@ -1,16 +1,26 @@
 # Counting Calories
 
-Counting Calories is a wellness and nutrition platform that combines health tracking, AI meal planning, recipe search, shopping list generation, and nutrition analytics.
+Counting Calories is a wellness and nutrition platform that combines health tracking, AI meal planning, recipe search, shopping list generation, nutrition analytics, and a conversational AI assistant.
 
 ## Tech Stack
 
 - Backend: NestJS, TypeORM, PostgreSQL
 - Frontend: React + TypeScript
 - Charts: Chart.js
-- AI: Groq (`llama-3.3-70b-versatile`)
+- AI: Groq (`llama-3.3-70b-versatile`) with deterministic fallbacks for the assistant
 - Infrastructure: Docker Compose
 
 ## Run With Docker
+
+### One Command Start
+
+Run:
+
+```bash
+./start.sh
+```
+
+The script creates `.env` from `.env.example` when needed and starts the full stack with Docker.
 
 ### What You Need First
 
@@ -18,23 +28,7 @@ Counting Calories is a wellness and nutrition platform that combines health trac
 - Docker Compose
 - Git
 
-### Start From Scratch
-
-1. Clone the repository and open the project folder.
-2. Create the environment file:
-
-```bash
-cp .env.example .env
-```
-
-3. Start the project:
-
-```bash
-docker compose up --build -d
-```
-
-4. Wait until the containers are running.
-5. Open the app:
+### Open the app
 
 - Frontend: http://localhost:3000
 - Backend: http://localhost:3001
@@ -91,6 +85,12 @@ docker compose exec backend npm run seed:recipes
 - `GET /meal-planner/nutrition/trends` - daily, weekly, and monthly nutrition trends
 - `GET /meal-planner/:id/nutrition-summary` - nutrition summary for a meal plan
 
+### Assistant
+
+- `GET /assistant/session/:sessionId` - load persisted conversation state
+- `POST /assistant/chat` - send a message and receive a context-aware reply
+- `DELETE /assistant/session/:sessionId` - clear the current chat session
+
 ### Recipes
 
 - `GET /recipes` - search and filter recipes
@@ -112,10 +112,87 @@ Few-shot examples are included to keep outputs consistent and structured.
 
 ## AI and Reliability
 
-- Groq is used for structured planning and summaries.
-- Low temperature and top-p settings keep JSON outputs stable.
-- Nutrition calculations use function calling with validation.
+- Groq is used for structured planning and optional response polishing.
+- The assistant keeps a structured system prompt with role, tone, safety boundaries, and response formatting rules.
+- Low temperature and top-p settings keep AI responses stable when the model is used.
+- Nutrition calculations and assistant routing use explicit function-style service methods with validation.
 - Rate limits, timeouts, malformed responses, and connectivity issues are handled with retries, fallbacks, and clear messages.
+
+## Assistant Architecture
+
+The assistant uses a two-layer design.
+
+### Conversation Layer
+
+- A chat panel in the frontend stores a persistent `sessionId` in local storage.
+- The backend stores conversation history and summary in the `assistant_sessions` table.
+- Follow-up questions are resolved from the current topic and recent turns.
+- Long conversations are compressed into a short summary while recent messages stay visible.
+
+### Data Access Layer
+
+- The assistant reads health profiles, goals, assessments, dietary preferences, meal plans, progress snapshots, and nutrition history from existing platform services.
+- It supports multiple data requests in one response and can render health, nutrition, and chart summaries together.
+- Access is scoped to the authenticated user only.
+
+## Prompt Engineering Strategy
+
+The assistant prompt defines:
+
+- Purpose: wellness and nutrition helper for the platform.
+- Tone: friendly, direct, and easy to scan.
+- Boundaries: no diagnosis, no sensitive PII, no other-user data.
+- Formatting: bullets, short sections, emphasized metrics, metric units only.
+- Examples: BMI, weight trend, meal plan, recipe, nutrition, and general wellness responses.
+
+## Model Selection Rationale
+
+- `llama-3.3-70b-versatile` is used for generation when the Groq API key is available.
+- The assistant prefers deterministic service logic first so core functionality still works if the model is offline.
+- Lower temperature is used for stable, structured responses.
+- The assistant uses a higher-token budget only for detailed explanations.
+
+## Conversation Management
+
+- The frontend stores a stable session identifier so the same chat can be resumed after refresh or reopen.
+- The backend preserves message history, active topic, and a compressed conversation summary.
+- When history grows, older turns are summarized and the most recent turns remain in full.
+- Follow-up prompts such as “tell me more about that” are resolved against the last active topic.
+
+## Function Calling Implementation
+
+The assistant exposes data access through explicit service methods for:
+
+- Health metrics and wellness score retrieval.
+- Health goals and preference access.
+- Meal plan and recipe summaries.
+- Nutritional analysis and chart generation.
+- Progress trend descriptions.
+
+Each path validates input first and returns a readable error if data is missing or unavailable.
+
+## Error Handling
+
+- Empty or oversized assistant messages are rejected with clear feedback.
+- Missing health or meal data returns a helpful fallback instead of a broken response.
+- Requests that look like medical emergencies are redirected to professional care.
+- Attempts to access sensitive PII or other users’ data are blocked.
+- The assistant falls back to cached or deterministic responses when AI services are unavailable.
+
+## Usage Guide
+
+Examples:
+
+- “What’s my current BMI?”
+- “How has my weight changed this month?”
+- “What’s on my meal plan today?”
+- “Tell me about my dinner recipe”
+- “How many calories have I consumed today?”
+- “Show me my weight trend for the last month”
+- “Show me how my protein intake compares to the target”
+- “Show me the breakdown of my macronutrients for today”
+
+The assistant also supports concise and detailed response modes, plus chart suggestions based on the current topic.
 
 ## Data Model
 

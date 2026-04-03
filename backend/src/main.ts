@@ -47,6 +47,13 @@ async function bootstrap() {
   });
   app.use('/ai/generate-insight', aiLimiter);
 
+  const assistantLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 15,
+    message: 'Too many assistant requests. Please slow down and try again.',
+  });
+  app.use('/assistant/chat', assistantLimiter);
+
   // Snapshot/progress update limiter: protect write endpoints without throttling reads.
   const updateLimiter = rateLimit({
     windowMs: 60 * 1000,

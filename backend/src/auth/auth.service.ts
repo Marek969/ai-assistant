@@ -26,6 +26,22 @@ export class AuthService {
     private mailerService: MailerService,
   ) {}
 
+  private deriveDisplayName(email?: string | null, fallbackName?: string | null): string | null {
+    const explicit = String(fallbackName || '').trim();
+    if (explicit) {
+      return explicit;
+    }
+
+    const emailPrefix = String(email || '').split('@')[0].trim();
+    if (!emailPrefix) {
+      return null;
+    }
+
+    return emailPrefix
+      .replace(/[._-]+/g, ' ')
+      .replace(/\b\w/g, (letter) => letter.toUpperCase());
+  }
+
   private async sendEmail(options: { to: string; subject: string; html: string }): Promise<boolean> {
     const sendGridApiKey = process.env.SENDGRID_API_KEY;
     const mailFromAddress = process.env.MAIL_FROM_EMAIL;
@@ -68,6 +84,7 @@ export class AuthService {
     const hashedPassword = await bcrypt.hash(password, 10);
     const user = this.userRepository.create({
       email,
+      display_name: this.deriveDisplayName(email),
       password_hash: hashedPassword,
       email_verified: false,
     });
@@ -189,6 +206,7 @@ export class AuthService {
       // 3. Create new user
       user = this.userRepository.create({
         email,
+        display_name: this.deriveDisplayName(email, profile.displayName || profile.username),
         oauth_provider: provider,
         oauth_id: profile.id,
         email_verified: true,

@@ -17,6 +17,9 @@ export class User {
   email: string;
 
   @Column({ nullable: true })
+  display_name: string | null;
+
+  @Column({ nullable: true })
   password_hash: string;
 
   @Column({ default: false })

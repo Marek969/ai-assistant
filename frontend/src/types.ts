@@ -80,6 +80,39 @@ export interface AIInsight {
   created_at: string;
 }
 
+export interface AssistantChartSpec {
+  type: 'line' | 'bar' | 'pie';
+  title: string;
+  labels: string[];
+  datasets: Array<{
+    label: string;
+    data: number[];
+    borderColor?: string;
+    backgroundColor?: string | string[];
+    fill?: boolean;
+  }>;
+  description?: string;
+}
+
+export interface AssistantMessageEntry {
+  role: 'user' | 'assistant';
+  content: string;
+  created_at: string;
+  topic?: string;
+  chart?: AssistantChartSpec | null;
+}
+
+export interface AssistantSessionResponse {
+  sessionId: string;
+  reply: string;
+  topic: string;
+  responseMode: 'concise' | 'detailed';
+  summary: string | null;
+  suggestions: string[];
+  chart: AssistantChartSpec | null;
+  messages: AssistantMessageEntry[];
+}
+
 export interface UserPreferences {
   data_consent_given: boolean;
   use_for_ai_insights: boolean;
