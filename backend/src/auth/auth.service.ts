@@ -102,7 +102,7 @@ export class AuthService {
       subject: 'Verify your email',
       html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-          <h2 style="color: #0f766e;">Welcome to Numbers Don\'t Lie</h2>
+          <h2 style="color: #0f766e;">Verify your email</h2>
           <p>Thanks for registering. Verify your email address to activate your account.</p>
           <p style="margin: 24px 0;">
             <a href="${verificationUrl}" style="background: #0f766e; color: #fff; padding: 12px 22px; border-radius: 8px; text-decoration: none; display: inline-block;">Verify email</a>
