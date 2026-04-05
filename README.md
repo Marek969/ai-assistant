@@ -2,6 +2,7 @@
 
 Wellness App is a wellness and nutrition platform that combines health tracking, AI meal planning, recipe search, shopping list generation, nutrition analytics, and a conversational AI assistant.
 
+
 ## Tech Stack
 
 - Backend: NestJS, TypeORM, PostgreSQL
