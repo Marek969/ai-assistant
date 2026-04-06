@@ -53,11 +53,28 @@ Formatting:
 - Bold the key numbers.
 - Keep responses easy to scan.
 
-Example:
-User: What's my current BMI?
-Assistant: Your BMI is **24.2** and it is in the normal range.
-User: How has my weight changed this month?
-Assistant: Your weight is down **1.4 kg** this month, which suggests steady progress.`;
+Few-shot examples:
+- Health metrics:
+  User: What's my current BMI?
+  Assistant: Your BMI is **24.2** and it is in the normal range.
+- Progress:
+  User: How has my weight changed this month?
+  Assistant: Your weight is down **1.4 kg** this month, which suggests steady progress.
+- Meal plan:
+  User: What's on my meal plan today?
+  Assistant: Here is your plan by meal time with calories for each meal.
+- Recipe:
+  User: How do I prepare tonight's meal?
+  Assistant: I list ingredients first, then step-by-step preparation.
+- Nutrition:
+  User: Am I meeting my protein target?
+  Assistant: You consumed **82 g** of protein out of **110 g**, so you still need about **28 g**.
+- General wellness:
+  User: How can I improve my sleep?
+  Assistant: Keep a consistent sleep schedule, reduce late caffeine, and keep your room dark and cool.
+- Follow-up context:
+  User: Is that enough protein?
+  Assistant: I resolve “that” using the previously discussed meal or day.`;
   }
 
   private sanitizeSessionKey(sessionId?: string) {
@@ -94,7 +111,7 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
     if (/(recipe|prepare|instructions?|ingredients?|dinner|lunch|breakfast)/.test(lower)) return 'recipe';
     if (/(meal plan|what('?s| is) on|meal for|tomorrow|today)/.test(lower)) return 'meal_plan';
     if (/(calories?|protein|carbs?|fats?|macro|nutrition|intake)/.test(lower)) return 'nutrition';
-    if (/(progress|goal|close am i|am i making progress|target)/.test(lower)) return 'progress';
+    if (/(progress|goal|close am i|am i making progress|target|weight changed|how has my weight changed|this month|this week|plateau)/.test(lower)) return 'progress';
     if (/(sleep|stretches?|wellness|back pain|recovery)/.test(lower)) return 'wellness';
     if (/(bmi|weight|wellness score|activity level|goals?|preferences?)/.test(lower)) return 'health_metrics';
     return session.active_topic ? (session.active_topic as Intent) : 'wellness';
@@ -102,7 +119,7 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
 
   private isFollowUp(message: string) {
     const lower = message.toLowerCase();
-    return /(tell me more|why is that|what about that|can you explain|more about that|that\?|it\?)/.test(lower);
+    return /(tell me more|more about that|why is that|what about that|can you explain|is that enough|is it enough|that enough|how about that|what about it|what does that show|that chart|that meal|it\?|that\?)/.test(lower.replace(/\s+/g, ' '));
   }
 
   private extractMetricKeys(message: string) {
@@ -119,11 +136,59 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
 
   private extractRelativeDate(message: string) {
     const lower = message.toLowerCase();
+    if (lower.includes('tonight')) return 'today';
     if (lower.includes('tomorrow')) return 'tomorrow';
     if (lower.includes('today')) return 'today';
     if (lower.includes('week')) return 'week';
     if (lower.includes('month')) return 'month';
     return null;
+  }
+
+  private isChartDescriptionRequest(message: string) {
+    const lower = message.toLowerCase();
+    return /(describe|interpret|explain).*(chart|graph|trend)|from the chart|what does (it|that) show/.test(lower);
+  }
+
+  private getLastChart(session: AssistantSession): AssistantChartSpec | null {
+    const messages = Array.isArray(session.messages) ? session.messages : [];
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.chart) {
+        return messages[index].chart || null;
+      }
+    }
+    return null;
+  }
+
+  private describeChart(chart: AssistantChartSpec): string {
+    const dataset = chart.datasets?.[0];
+    const values = (dataset?.data || []).map((value) => Number(value || 0));
+    if (values.length === 0) {
+      return 'The chart is available, but there is not enough data to interpret a trend yet.';
+    }
+
+    if (chart.type === 'line') {
+      const first = values[0];
+      const last = values[values.length - 1];
+      const delta = last - first;
+      const direction = Math.abs(delta) < 0.2 ? 'staying relatively stable' : delta < 0 ? 'trending downward' : 'trending upward';
+      return `The chart shows a ${direction} pattern. It moved from **${first.toFixed(1)}** to **${last.toFixed(1)}**, a net change of **${delta.toFixed(1)}** across the selected period.`;
+    }
+
+    if (chart.type === 'bar') {
+      const secondDataset = chart.datasets?.[1];
+      const consumed = Number(values[0] || 0);
+      const target = Number(secondDataset?.data?.[0] || 0);
+      const gap = consumed - target;
+      const status = gap >= 0 ? 'at or above target' : 'below target';
+      return `The comparison bar chart shows **${consumed.toFixed(1)}** versus a target of **${target.toFixed(1)}**. You are currently ${status} by **${Math.abs(gap).toFixed(1)}**.`;
+    }
+
+    const total = values.reduce((acc, value) => acc + value, 0);
+    const maxIndex = values.reduce((bestIndex, value, index, arr) => (value > arr[bestIndex] ? index : bestIndex), 0);
+    const topLabel = chart.labels?.[maxIndex] || 'Largest category';
+    const topValue = values[maxIndex] || 0;
+    const share = total > 0 ? (topValue / total) * 100 : 0;
+    return `The pie chart is dominated by **${topLabel}** at **${topValue.toFixed(1)}**, about **${share.toFixed(1)}%** of the total.`;
   }
 
   private compactHistory(messages: AssistantMessageEntry[]) {
@@ -276,12 +341,20 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
     return lines.join('\n');
   }
 
-  private buildProgressResponse(userName: string, context: any, mode: AssistantResponseMode) {
+  private buildProgressResponse(userName: string, context: any, mode: AssistantResponseMode, relativeDate: string | null) {
     const profile = context.profile;
     const goal = context.goals?.[0];
     const snapshots = context.snapshots || [];
-    const first = snapshots[0];
-    const last = snapshots[snapshots.length - 1];
+    const now = Date.now();
+    const timeWindowDays = relativeDate === 'month' ? 31 : relativeDate === 'week' ? 7 : null;
+    const scopedSnapshots = timeWindowDays
+      ? snapshots.filter((snapshot: any) => {
+          const recordedAt = new Date(snapshot.recorded_at).getTime();
+          return Number.isFinite(recordedAt) && now - recordedAt <= timeWindowDays * 86400000;
+        })
+      : snapshots;
+    const first = scopedSnapshots[0] || snapshots[0];
+    const last = scopedSnapshots[scopedSnapshots.length - 1] || snapshots[snapshots.length - 1];
     const weightDelta = first && last && first.weight_kg != null && last.weight_kg != null
       ? Number(last.weight_kg) - Number(first.weight_kg)
       : null;
@@ -304,7 +377,9 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
     if (weightDelta != null) {
       lines.push('');
       lines.push('**Recent trend**');
-      lines.push(`- Your recorded weight changed by **${weightDelta.toFixed(1)} kg** across the tracked history.`);
+      const periodLabel = relativeDate === 'month' ? 'this month' : relativeDate === 'week' ? 'this week' : 'across the tracked history';
+      const direction = Math.abs(weightDelta) < 0.2 ? 'stayed stable' : weightDelta < 0 ? 'decreased' : 'increased';
+      lines.push(`- Your weight **${direction}** by **${Math.abs(weightDelta).toFixed(1)} kg** ${periodLabel}.`);
     }
 
     if (mode === 'detailed') {
@@ -394,7 +469,11 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
     const lower = message.toLowerCase();
     const plan = context.latestPlan;
     const preferredMealType = lower.includes('lunch') ? 'lunch' : lower.includes('breakfast') ? 'breakfast' : 'dinner';
-    const meal = (plan?.meals || []).find((item: any) => String(item.meal_type || '').toLowerCase().includes(preferredMealType)) || (plan?.meals || [])[0];
+    const today = new Date();
+    const targetDate = new Date(today.getTime() + (lower.includes('tomorrow') ? 86400000 : 0)).toISOString().slice(0, 10);
+    const dateFilteredMeals = (plan?.meals || []).filter((item: any) => String(item.scheduled_time || '').slice(0, 10) === targetDate);
+    const mealPool = dateFilteredMeals.length > 0 ? dateFilteredMeals : (plan?.meals || []);
+    const meal = mealPool.find((item: any) => String(item.meal_type || '').toLowerCase().includes(preferredMealType)) || mealPool[0];
 
     if (!meal) {
       return {
@@ -436,10 +515,11 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
       reply: lines.join('\n'),
       chart: null,
       recipeId: recipe?.id || null,
+      mealType: meal?.meal_type || null,
     };
   }
 
-  private buildNutritionResponse(userName: string, context: any, mode: AssistantResponseMode) {
+  private buildNutritionResponse(userName: string, context: any, mode: AssistantResponseMode, message: string, relativeDate: string | null, session: AssistantSession) {
     const plan = context.latestPlan;
     if (!plan) {
       return {
@@ -448,7 +528,24 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
       };
     }
 
-    const totals = (plan.meals || []).reduce(
+    const lower = message.toLowerCase();
+    const explicitMealType = lower.includes('breakfast') ? 'breakfast' : lower.includes('lunch') ? 'lunch' : lower.includes('dinner') ? 'dinner' : null;
+    const inferredMealType = this.isFollowUp(message) ? (session.context_state?.last_meal_type || null) : null;
+    const targetMealType = explicitMealType || inferredMealType;
+    const targetDate = relativeDate === 'tomorrow'
+      ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+      : relativeDate === 'today'
+        ? new Date().toISOString().slice(0, 10)
+        : null;
+
+    const scopedMeals = (plan.meals || []).filter((meal: any) => {
+      const byType = targetMealType ? String(meal.meal_type || '').toLowerCase().includes(targetMealType) : true;
+      const byDate = targetDate ? String(meal.scheduled_time || '').slice(0, 10) === targetDate : true;
+      return byType && byDate;
+    });
+    const mealsForTotals = scopedMeals.length > 0 ? scopedMeals : (plan.meals || []);
+
+    const totals = mealsForTotals.reduce(
       (acc: any, meal: any) => {
         acc.calories += Number(meal.nutrition?.calories || 0);
         acc.protein += Number(meal.nutrition?.protein || 0);
@@ -461,8 +558,9 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
 
     const targets = context.preferences?.macronutrient_targets || { protein: 110, carbs: 220, fats: 65 };
     const targetCalories = Number(context.preferences?.calorie_target || 2000);
+    const scopeLabel = targetMealType ? `${targetMealType}${targetDate ? ` on ${targetDate}` : ''}` : (relativeDate === 'today' ? 'today' : relativeDate === 'tomorrow' ? 'tomorrow' : 'the selected plan');
     const lines = [
-      `Hi ${userName}. Here is your nutrition summary.`,
+      `Hi ${userName}. Here is your nutrition summary for ${scopeLabel}.`,
       '',
       `- Calories: **${totals.calories.toFixed(0)} kcal** out of **${targetCalories} kcal**`,
       `- Protein: **${totals.protein.toFixed(1)} g** out of **${Number(targets.protein || 0).toFixed(1)} g**`,
@@ -491,8 +589,18 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
     return { reply: lines.join('\n'), chart };
   }
 
-  private buildVisualizationResponse(userName: string, context: any, message: string): { reply: string; chart: AssistantChartSpec | null } {
+  private buildVisualizationResponse(userName: string, context: any, message: string, session: AssistantSession): { reply: string; chart: AssistantChartSpec | null } {
     const lower = message.toLowerCase();
+    if (this.isChartDescriptionRequest(message) || (this.isFollowUp(message) && this.getLastChart(session))) {
+      const lastChart = this.getLastChart(session);
+      if (lastChart) {
+        return {
+          reply: `Hi ${userName}. ${this.describeChart(lastChart)}`,
+          chart: null,
+        };
+      }
+    }
+
     const wantsPie = lower.includes('pie') || lower.includes('breakdown') || lower.includes('macronutrient');
     const wantsBar = lower.includes('bar') || lower.includes('compare') || lower.includes('vs');
     const snapshots = context.snapshots || [];
@@ -616,7 +724,7 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
       suggestions.push('Would you like a weight trend chart or a goal comparison?');
       topic = 'health_metrics';
     } else if (intent === 'progress' || (this.isFollowUp(message) && session.active_topic === 'progress')) {
-      reply = this.buildProgressResponse(userName, context, responseMode);
+      reply = this.buildProgressResponse(userName, context, responseMode, relativeDate);
       suggestions.push('I can show a trend chart for this progress update.');
       topic = 'progress';
     } else if (intent === 'meal_plan') {
@@ -630,18 +738,22 @@ Assistant: Your weight is down **1.4 kg** this month, which suggests steady prog
       const recipeResponse = this.buildRecipeResponse(userName, context, responseMode, message);
       reply = recipeResponse.reply;
       if (recipeResponse.recipeId) {
-        session.context_state = { ...session.context_state, last_recipe_id: recipeResponse.recipeId } as AssistantContextState;
+        session.context_state = {
+          ...session.context_state,
+          last_recipe_id: recipeResponse.recipeId,
+          last_meal_type: recipeResponse.mealType || session.context_state?.last_meal_type || null,
+        } as AssistantContextState;
       }
       suggestions.push('I can also compare this meal with your protein target.');
       topic = 'recipe';
     } else if (intent === 'nutrition') {
-      const nutritionResponse = this.buildNutritionResponse(userName, context, responseMode);
+      const nutritionResponse = this.buildNutritionResponse(userName, context, responseMode, message, relativeDate, session);
       reply = nutritionResponse.reply;
       chart = nutritionResponse.chart;
       suggestions.push('Would you like the same data as a macro breakdown chart?');
       topic = 'nutrition';
     } else if (intent === 'visualization') {
-      const vizResponse = this.buildVisualizationResponse(userName, context, message);
+      const vizResponse = this.buildVisualizationResponse(userName, context, message, session);
       reply = vizResponse.reply;
       chart = vizResponse.chart;
       suggestions.push('I can also describe the chart in plain language.');

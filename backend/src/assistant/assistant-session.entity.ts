@@ -30,6 +30,7 @@ export interface AssistantContextState {
   last_metric_keys?: string[];
   last_meal_plan_id?: number | null;
   last_recipe_id?: number | null;
+  last_meal_type?: string | null;
   last_chart_type?: AssistantChartSpec['type'] | null;
   response_mode?: AssistantResponseMode;
   summary?: string | null;
