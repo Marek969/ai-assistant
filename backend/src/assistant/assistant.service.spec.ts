@@ -357,6 +357,15 @@ describe('AssistantService', () => {
     expect((result.suggestions || []).join(' ').toLowerCase()).toContain('chart');
   });
 
+  it('provides personalized priorities when asked how to improve wellness score', async () => {
+    const result = await service.chat(1, 'What should I focus on to improve my wellness score?', 'wellness-focus');
+
+    expect(result.topic).toBe('health_metrics');
+    expect(result.reply).toContain('wellness score');
+    expect(result.reply.toLowerCase()).toContain('priority actions');
+    expect(result.reply.toLowerCase()).toContain('activity');
+  });
+
   it('compresses long conversation history and keeps concise summary after 10+ turns', async () => {
     const sessionId = 'long-history-session';
     const turns = [

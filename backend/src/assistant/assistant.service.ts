@@ -387,6 +387,51 @@ Few-shot examples:
     return lines.join('\n');
   }
 
+  private buildWellnessScoreFocusResponse(userName: string, context: any, mode: AssistantResponseMode) {
+    const lines = [`Hi ${userName}. Here is what to focus on to improve your wellness score.`];
+    lines.push('');
+    lines.push(`- Current wellness score: **${Math.round(Number(context.wellnessScore || 0))}/100**`);
+
+    const priorities: string[] = [];
+    const weeklyDays = Number(context.assessment?.weekly_activity_days || 0);
+    if (weeklyDays < 4) {
+      priorities.push(`Activity consistency is the biggest gap right now (${weeklyDays} active days/week). Aim for **4-5 days/week** with moderate sessions.`);
+    }
+
+    if (context.profile?.height_cm && context.profile?.weight_kg) {
+      const bmi = this.healthService.calculateBMI(Number(context.profile.height_cm), Number(context.profile.weight_kg));
+      if (bmi >= 25) {
+        priorities.push(`Body composition trend is a secondary lever (BMI **${bmi.toFixed(1)}**). Keep a small calorie deficit and maintain protein intake.`);
+      } else if (bmi < 18.5) {
+        priorities.push(`Body composition trend is a secondary lever (BMI **${bmi.toFixed(1)}**). Increase energy intake with balanced meals and strength work.`);
+      }
+    }
+
+    const goal = context.goals?.[0];
+    if (goal?.target_activity_level) {
+      priorities.push(`Your target activity level is **${String(goal.target_activity_level).replace(/_/g, ' ')}**. Progressing toward this target should improve your score over time.`);
+    }
+
+    if (priorities.length === 0) {
+      priorities.push('Keep sleep timing consistent, hydrate well, and maintain regular training to improve score stability.');
+    }
+
+    lines.push('');
+    lines.push('**Priority actions**');
+    priorities.slice(0, 3).forEach((item) => lines.push(`- ${item}`));
+
+    if (mode === 'detailed') {
+      lines.push('');
+      lines.push('**Next 7 days**');
+      lines.push('- Add one extra activity day compared to your current baseline.');
+      lines.push('- Keep meal timing and hydration consistent on training days.');
+    }
+
+    lines.push('');
+    lines.push('If you want, I can also show a trend chart to track whether these changes move your score upward.');
+    return lines.join('\n');
+  }
+
   private buildProgressResponse(userName: string, context: any, mode: AssistantResponseMode, relativeDate: string | null): {
     reply: string;
     notice?: { code: string; message: string } | null;
@@ -829,7 +874,11 @@ Few-shot examples:
     let notice: { code: string; message: string } | null = null;
 
     if (intent === 'health_metrics' || (this.isFollowUp(message) && session.active_topic === 'health_metrics')) {
-      reply = this.buildHealthResponse(userName, metricKeys, context, responseMode);
+      const lower = message.toLowerCase();
+      const asksForWellnessImprovement = /improve.*wellness score|wellness score.*improve|focus.*wellness score|improve my wellness/.test(lower);
+      reply = asksForWellnessImprovement
+        ? this.buildWellnessScoreFocusResponse(userName, context, responseMode)
+        : this.buildHealthResponse(userName, metricKeys, context, responseMode);
       suggestions.push('Would you like a weight trend chart or a goal comparison?');
       topic = 'health_metrics';
     } else if (intent === 'progress' || (this.isFollowUp(message) && session.active_topic === 'progress')) {
