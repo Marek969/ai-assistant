@@ -160,6 +160,7 @@ describe('AssistantService', () => {
         },
       ],
     } as never);
+    mealPlanRepository.find.mockResolvedValue([] as never);
 
     progressSnapshotRepository.find.mockResolvedValue([
       { recorded_at: '2026-03-10T00:00:00.000Z', weight_kg: 77 },
@@ -177,6 +178,10 @@ describe('AssistantService', () => {
 
   it('rejects empty messages with a helpful validation error', async () => {
     await expect(service.chat(1, '   ', 'session-1')).rejects.toThrow(BadRequestException);
+  });
+
+  it('rejects symbol-only malformed input with validation error', async () => {
+    await expect(service.chat(1, '№;%:?**', 'session-1')).rejects.toThrow(BadRequestException);
   });
 
   it('returns multiple health metrics in one response', async () => {
@@ -248,5 +253,161 @@ describe('AssistantService', () => {
 
     expect(result.reply).toMatch(/cannot reveal|seek immediate medical care/i);
     expect(result.topic).toBe('safety');
+  });
+
+  it('routes all six core conversation types without prior prompting', async () => {
+    const cases: Array<{ message: string; topic: string }> = [
+      { message: 'What is my BMI and current weight?', topic: 'health_metrics' },
+      { message: 'How has my progress changed this week?', topic: 'progress' },
+      { message: 'What is my meal plan for today?', topic: 'meal_plan' },
+      { message: 'How do I prepare tonight\'s dinner?', topic: 'recipe' },
+      { message: 'Am I meeting my calorie and protein intake targets today?', topic: 'nutrition' },
+      { message: 'How can I improve my sleep and recovery?', topic: 'wellness' },
+    ];
+
+    for (const testCase of cases) {
+      const result = await service.chat(1, testCase.message, `core-${testCase.topic}`);
+      expect(result.topic).toBe(testCase.topic);
+      expect(result.reply.length).toBeGreaterThan(20);
+    }
+  });
+
+  it('routes protein follow-up to nutrition after recipe context', async () => {
+    const session = baseSession();
+    session.active_topic = 'recipe';
+    session.messages = [
+      {
+        role: 'assistant',
+        content: 'Here is your dinner recipe summary.',
+        created_at: new Date().toISOString(),
+        topic: 'recipe',
+      },
+    ];
+    session.context_state = { last_meal_type: 'breakfast' };
+    await buildModule(session);
+
+    const result = await service.chat(1, 'Is that enough protein?', 'session-1');
+
+    expect(result.topic).toBe('nutrition');
+    expect(result.reply.toLowerCase()).toContain('protein');
+    expect(result.reply.toLowerCase()).toContain('breakfast');
+  });
+
+  it('retrieves health and nutrition data consistently in the same conversation', async () => {
+    const health = await service.chat(1, 'What is my BMI and wellness score?', 'mixed-session');
+    const nutrition = await service.chat(1, 'How much protein and calories did I consume today?', 'mixed-session');
+
+    expect(health.topic).toBe('health_metrics');
+    expect(health.reply).toContain('**');
+    expect(health.reply).toContain('BMI');
+    expect(health.reply).toContain('kg');
+
+    expect(nutrition.topic).toBe('nutrition');
+    expect(nutrition.reply).toContain('Protein');
+    expect(nutrition.reply).toContain('Calories');
+    expect(nutrition.reply).toContain('kcal');
+    expect(nutrition.reply).toContain(' g');
+    expect(nutrition.reply).toContain('**');
+  });
+
+  it('returns structured notice when progress data is unavailable for requested date range', async () => {
+    progressSnapshotRepository.find.mockResolvedValue([] as never);
+    jest.spyOn(Date, 'now').mockReturnValue(new Date('2026-06-01T12:00:00.000Z').getTime());
+
+    const result = await service.chat(1, 'How has my progress changed this week?', 'no-progress-session');
+
+    expect(result.topic).toBe('progress');
+    expect(result.notice).toBeTruthy();
+    expect(result.notice?.code).toBe('NO_PROGRESS_DATA');
+  });
+
+  it('keeps context across 5+ turns with topic switches and indirect references', async () => {
+    const sessionId = 'five-turn-context';
+
+    const turn1 = await service.chat(1, 'What is my meal plan for today?', sessionId);
+    expect(turn1.topic).toBe('meal_plan');
+
+    const turn2 = await service.chat(1, 'How do I prepare tonight\'s dinner?', sessionId);
+    expect(turn2.topic).toBe('recipe');
+    expect(turn2.reply.toLowerCase()).toContain('recipe summary');
+
+    const turn3 = await service.chat(1, 'Is that enough protein?', sessionId);
+    expect(turn3.topic).toBe('nutrition');
+    expect(turn3.reply.toLowerCase()).toContain('protein');
+    expect(turn3.reply.toLowerCase()).toContain('dinner');
+
+    const turn4 = await service.chat(1, 'How has my weight changed this week?', sessionId);
+    expect(turn4.topic).toBe('progress');
+    expect(turn4.reply.toLowerCase()).toContain('this week');
+
+    const turn5 = await service.chat(1, 'Can you explain that more?', sessionId);
+    expect(turn5.topic).toBe('progress');
+    expect(turn5.reply.toLowerCase()).toContain('progress update');
+
+    const turn6 = await service.chat(1, 'What about my BMI?', sessionId);
+    expect(turn6.topic).toBe('health_metrics');
+    expect(turn6.reply).toContain('BMI');
+  });
+
+  it('proactively suggests a chart when discussing protein without explicit visualization request', async () => {
+    const result = await service.chat(1, 'Can you discuss my protein consumption patterns for today?', 'proactive-chart');
+
+    expect(result.topic).toBe('nutrition');
+    expect(result.reply).toContain('Protein');
+    expect((result.suggestions || []).join(' ').toLowerCase()).toContain('chart');
+  });
+
+  it('compresses long conversation history and keeps concise summary after 10+ turns', async () => {
+    const sessionId = 'long-history-session';
+    const turns = [
+      'What is my meal plan for today?',
+      'How much protein did I consume today?',
+      'How many calories did I consume today?',
+      'Am I meeting my macro targets?',
+      'Is that enough protein?',
+      'What is my meal plan for tomorrow?',
+      'How has my weight changed this week?',
+      'Can you explain that more?',
+      'What is my BMI now?',
+      'How can I improve my sleep?',
+      'Summarize my nutrition today.',
+    ];
+
+    let lastResult: any = null;
+    for (const prompt of turns) {
+      lastResult = await service.chat(1, prompt, sessionId);
+    }
+
+    expect(lastResult).toBeTruthy();
+    expect((lastResult.messages || []).length).toBeLessThanOrEqual(10);
+    expect(lastResult.summary).toBeTruthy();
+    expect(String(lastResult.summary)).toContain('Earlier topics:');
+  });
+
+  it('shifts detail focus from nutrition to exercise after long conversation', async () => {
+    const sessionId = 'topic-shift-session';
+    const nutritionTurns = [
+      'How many calories did I consume today?',
+      'How much protein did I consume today?',
+      'Am I meeting carb targets?',
+      'What about fats?',
+      'Is that enough protein?',
+      'How many calories for breakfast?',
+      'How many calories for lunch?',
+      'How many calories for dinner?',
+      'Compare my protein intake to target.',
+      'Summarize my nutrition pattern this week.',
+    ];
+
+    for (const prompt of nutritionTurns) {
+      await service.chat(1, prompt, sessionId);
+    }
+
+    const shifted = await service.chat(1, 'How should I structure my exercise recovery this week?', sessionId);
+
+    expect(shifted.topic).toBe('wellness');
+    expect(shifted.reply.toLowerCase()).toContain('wellness');
+    expect((shifted.suggestions || []).join(' ').toLowerCase()).toContain('sleep');
+    expect((shifted.messages || []).length).toBeLessThanOrEqual(10);
   });
 });

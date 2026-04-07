@@ -108,11 +108,11 @@ Few-shot examples:
     const lower = message.toLowerCase();
     if (this.detectSafetyIssue(message)) return 'safety';
     if (/(chart|visuali[sz]e|graph|breakdown|trend)/.test(lower)) return 'visualization';
+    if (/(sleep|stretches?|back pain|recovery|exercise|workout|training)/.test(lower) || /wellness(?!\s*score)/.test(lower)) return 'wellness';
     if (/(recipe|prepare|instructions?|ingredients?|dinner|lunch|breakfast)/.test(lower)) return 'recipe';
-    if (/(meal plan|what('?s| is) on|meal for|tomorrow|today)/.test(lower)) return 'meal_plan';
     if (/(calories?|protein|carbs?|fats?|macro|nutrition|intake)/.test(lower)) return 'nutrition';
+    if (/(meal plan|what('?s| is) on|meal for|plan for|what('?s| is) for (today|tomorrow)|today('?s)? meals?|tomorrow('?s)? meals?)/.test(lower)) return 'meal_plan';
     if (/(progress|goal|close am i|am i making progress|target|weight changed|how has my weight changed|this month|this week|plateau)/.test(lower)) return 'progress';
-    if (/(sleep|stretches?|wellness|back pain|recovery)/.test(lower)) return 'wellness';
     if (/(bmi|weight|wellness score|activity level|goals?|preferences?)/.test(lower)) return 'health_metrics';
     return session.active_topic ? (session.active_topic as Intent) : 'wellness';
   }
@@ -237,22 +237,67 @@ Few-shot examples:
     return this.sessionRepository.save(created);
   }
 
-  private async loadContext(userId: number) {
-    const [profile, goals, assessment, preferences, wellnessScore, latestPlan, snapshots] = await Promise.all([
-      this.healthService.getHealthProfile(userId).catch(() => null),
-      this.healthService.getFitnessGoals(userId).catch(() => []),
-      this.healthService.getFitnessAssessment(userId).catch(() => null),
-      this.userService.getUserPreferences(userId).catch(() => null),
-      this.healthService.calculateWellnessScore(userId).catch(() => 0),
-      this.mealPlanRepository.findOne({
-        where: { user_id: userId },
-        order: { created_at: 'DESC' },
-        relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
-      }).catch(() => null),
-      this.progressSnapshotRepository.find({ where: { user_id: userId }, order: { recorded_at: 'ASC' }, take: 12 }).catch(() => []),
-    ]);
+  private async getLatestPlan(userId: number) {
+    return this.mealPlanRepository.findOne({
+      where: { user_id: userId },
+      order: { created_at: 'DESC' },
+      relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
+    }).catch(() => null);
+  }
 
-    return { profile, goals, assessment, preferences, wellnessScore, latestPlan, snapshots };
+  private async loadContext(userId: number, intent: Intent) {
+    const base = {
+      profile: null,
+      goals: [],
+      assessment: null,
+      preferences: null,
+      wellnessScore: 0,
+      latestPlan: null,
+      snapshots: [],
+    };
+
+    if (intent === 'health_metrics') {
+      const [profile, goals, assessment, preferences, wellnessScore] = await Promise.all([
+        this.healthService.getHealthProfile(userId).catch(() => null),
+        this.healthService.getFitnessGoals(userId).catch(() => []),
+        this.healthService.getFitnessAssessment(userId).catch(() => null),
+        this.userService.getUserPreferences(userId).catch(() => null),
+        this.healthService.calculateWellnessScore(userId).catch(() => 0),
+      ]);
+      return { ...base, profile, goals, assessment, preferences, wellnessScore };
+    }
+
+    if (intent === 'progress') {
+      const [profile, goals, snapshots] = await Promise.all([
+        this.healthService.getHealthProfile(userId).catch(() => null),
+        this.healthService.getFitnessGoals(userId).catch(() => []),
+        this.progressSnapshotRepository.find({ where: { user_id: userId }, order: { recorded_at: 'ASC' }, take: 12 }).catch(() => []),
+      ]);
+      return { ...base, profile, goals, snapshots };
+    }
+
+    if (intent === 'meal_plan' || intent === 'recipe') {
+      const latestPlan = await this.getLatestPlan(userId);
+      return { ...base, latestPlan };
+    }
+
+    if (intent === 'nutrition') {
+      const [latestPlan, preferences] = await Promise.all([
+        this.getLatestPlan(userId),
+        this.userService.getUserPreferences(userId).catch(() => null),
+      ]);
+      return { ...base, latestPlan, preferences };
+    }
+
+    if (intent === 'visualization') {
+      const [latestPlan, snapshots] = await Promise.all([
+        this.getLatestPlan(userId),
+        this.progressSnapshotRepository.find({ where: { user_id: userId }, order: { recorded_at: 'ASC' }, take: 12 }).catch(() => []),
+      ]);
+      return { ...base, latestPlan, snapshots };
+    }
+
+    return base;
   }
 
   private formatNameFromUser(userName: string) {
@@ -342,7 +387,10 @@ Few-shot examples:
     return lines.join('\n');
   }
 
-  private buildProgressResponse(userName: string, context: any, mode: AssistantResponseMode, relativeDate: string | null) {
+  private buildProgressResponse(userName: string, context: any, mode: AssistantResponseMode, relativeDate: string | null): {
+    reply: string;
+    notice?: { code: string; message: string } | null;
+  } {
     const profile = context.profile;
     const goal = context.goals?.[0];
     const snapshots = context.snapshots || [];
@@ -361,6 +409,18 @@ Few-shot examples:
       : null;
 
     const lines = [`Hi ${userName}. Here's your progress update.`];
+    let notice: { code: string; message: string } | null = null;
+
+    if ((relativeDate === 'week' || relativeDate === 'month') && scopedSnapshots.length === 0) {
+      const period = relativeDate === 'week' ? 'week' : 'month';
+      lines.push('');
+      lines.push(`- I do not have recorded progress snapshots for the requested ${period}.`);
+      lines.push('- Save a new snapshot in Analytics and ask again to get a trend.');
+      notice = {
+        code: 'NO_PROGRESS_DATA',
+        message: `No recorded progress data is available for the requested ${period}.`,
+      };
+    }
     if (goal) {
       lines.push('');
       lines.push('**Goal progress**');
@@ -392,7 +452,10 @@ Few-shot examples:
 
     lines.push('');
     lines.push('I can also compare this against your target or build a progress chart.');
-    return lines.join('\n');
+    return {
+      reply: lines.join('\n'),
+      notice,
+    };
   }
 
   private async pickMealPlanForDate(userId: number, targetDate: string | null, latestPlan: any) {
@@ -404,13 +467,48 @@ Few-shot examples:
       where: { user_id: userId },
       order: { created_at: 'DESC' },
       relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
-      take: 20,
+      take: 60,
     });
+
+    if (targetDate === 'week' || targetDate === 'month') {
+      const windowDays = targetDate === 'week' ? 7 : 30;
+      const today = new Date();
+      const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+      const end = new Date(start.getTime() + (windowDays - 1) * 86400000);
+
+      const inWindowMeals = plans
+        .flatMap((plan) => plan.meals || [])
+        .filter((meal: any) => {
+          const mealDate = new Date(String(meal.scheduled_time || ''));
+          if (Number.isNaN(mealDate.getTime())) return false;
+          const day = new Date(Date.UTC(mealDate.getUTCFullYear(), mealDate.getUTCMonth(), mealDate.getUTCDate()));
+          return day.getTime() >= start.getTime() && day.getTime() <= end.getTime();
+        });
+
+      // Fallback to latest historical window if forward-looking window has no data.
+      const fallbackMeals = plans
+        .flatMap((plan) => plan.meals || [])
+        .slice(0)
+        .sort((a: any, b: any) => new Date(a.scheduled_time).getTime() - new Date(b.scheduled_time).getTime())
+        .slice(-windowDays * 5);
+
+      const scopedMeals = inWindowMeals.length > 0 ? inWindowMeals : fallbackMeals;
+      return {
+        ...(latestPlan || {}),
+        meals: scopedMeals,
+      };
+    }
+
+    const resolvedDate = targetDate === 'today'
+      ? new Date().toISOString().slice(0, 10)
+      : targetDate === 'tomorrow'
+        ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+        : targetDate;
 
     const matchingPlan = plans.find((plan) => {
       const planDate = String(plan.date || '').slice(0, 10);
-      const mealDate = (plan.meals || []).some((meal: any) => String(meal.scheduled_time || '').slice(0, 10) === targetDate);
-      return planDate === targetDate || mealDate;
+      const mealDate = (plan.meals || []).some((meal: any) => String(meal.scheduled_time || '').slice(0, 10) === resolvedDate);
+      return planDate === resolvedDate || mealDate;
     });
 
     return matchingPlan || latestPlan;
@@ -717,10 +815,10 @@ Few-shot examples:
       };
     }
 
-    const context = await this.loadContext(userId);
-    const userName = this.formatNameFromUser(await this.userService.getUserDisplayName(userId));
     const detectedIntent = this.detectIntent(message, session);
-    const intent = this.isFollowUp(message) && session.active_topic ? (session.active_topic as Intent) : detectedIntent;
+    const intent = this.resolveIntentForFollowUp(detectedIntent, message, session);
+    const context = await this.loadContext(userId, intent);
+    const userName = this.formatNameFromUser(await this.userService.getUserDisplayName(userId));
     const relativeDate = this.extractRelativeDate(message);
     const metricKeys = this.extractMetricKeys(message);
 
@@ -735,7 +833,9 @@ Few-shot examples:
       suggestions.push('Would you like a weight trend chart or a goal comparison?');
       topic = 'health_metrics';
     } else if (intent === 'progress' || (this.isFollowUp(message) && session.active_topic === 'progress')) {
-      reply = this.buildProgressResponse(userName, context, responseMode, relativeDate);
+      const progressResponse = this.buildProgressResponse(userName, context, responseMode, relativeDate);
+      reply = progressResponse.reply;
+      notice = progressResponse.notice || null;
       suggestions.push('I can show a trend chart for this progress update.');
       topic = 'progress';
     } else if (intent === 'meal_plan') {
@@ -812,6 +912,25 @@ Few-shot examples:
     };
   }
 
+  private resolveIntentForFollowUp(detectedIntent: Intent, message: string, session: AssistantSession): Intent {
+    if (!this.isFollowUp(message) || !session.active_topic) {
+      return detectedIntent;
+    }
+
+    // If follow-up explicitly asks about nutrition metrics, keep it in nutrition
+    // and let meal context (last_meal_type) resolve references like "that".
+    if (detectedIntent === 'nutrition') {
+      return 'nutrition';
+    }
+
+    // Generic follow-up ("tell me more", "what about that") stays on active topic.
+    if (detectedIntent === 'wellness') {
+      return session.active_topic as Intent;
+    }
+
+    return detectedIntent;
+  }
+
   async getSessionState(userId: number, sessionId?: string): Promise<AssistantResponse> {
     const key = this.sanitizeSessionKey(sessionId);
     const session = await this.getOrCreateSession(userId, key);
@@ -833,6 +952,9 @@ Few-shot examples:
     if (!normalizedMessage) {
       throw new BadRequestException('Please enter a message for the assistant.');
     }
+    if (!/[\p{L}\p{N}]/u.test(normalizedMessage)) {
+      throw new BadRequestException('Please enter a clear question using letters or numbers (for example: "What is my meal plan for this week?").');
+    }
     if (normalizedMessage.length > 3000) {
       throw new BadRequestException('Message is too long. Please shorten it to under 3000 characters.');
     }
@@ -852,14 +974,18 @@ Few-shot examples:
       chart: generated.chart,
     });
 
+    const summaryFromFullHistory = this.summarizeHistory(history);
     const compactHistory = this.compactHistory(history);
-    const summary = generated.summary || this.summarizeHistory(compactHistory) || session.summary;
+    const summary = generated.summary || summaryFromFullHistory || this.summarizeHistory(compactHistory) || session.summary;
 
     session.messages = compactHistory;
     session.summary = summary;
     session.active_topic = generated.topic;
     session.response_mode = responseMode;
-    session.context_state = generated.context_state;
+    session.context_state = {
+      ...(generated.context_state || {}),
+      summary,
+    } as AssistantContextState;
 
     await this.sessionRepository.save(session);
 

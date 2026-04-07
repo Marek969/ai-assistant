@@ -553,13 +553,15 @@ function MainApp() {
   };
 
   const authRequest = useCallback(
-    async <T,>(method: 'get' | 'post' | 'put', url: string, body?: unknown): Promise<T> => {
+    async <T,>(method: 'get' | 'post' | 'put' | 'delete', url: string, body?: unknown): Promise<T> => {
       try {
         const response = method === 'get'
           ? await api.get<T>(url)
           : method === 'post'
             ? await api.post<T>(url, body)
-            : await api.put<T>(url, body);
+            : method === 'put'
+              ? await api.put<T>(url, body)
+              : await api.delete<T>(url);
         return response.data;
       } catch (requestError) {
         const msg = getErrorMessage(requestError).toLowerCase();
@@ -573,7 +575,9 @@ function MainApp() {
             ? await api.get<T>(url)
             : method === 'post'
               ? await api.post<T>(url, body)
-              : await api.put<T>(url, body);
+              : method === 'put'
+                ? await api.put<T>(url, body)
+                : await api.delete<T>(url);
           return retry.data;
         }
         throw requestError;
@@ -986,6 +990,7 @@ function MainApp() {
       ]);
       setNutritionTrends(trends);
       setNutritionSummary(summary);
+      setShoppingList(null);
       setMessage('Meal plan generated successfully.');
     } catch (requestError) {
       setError(getErrorMessage(requestError));
@@ -1195,6 +1200,7 @@ function MainApp() {
       ]);
       setNutritionTrends(trends);
       setNutritionSummary(summary);
+      setShoppingList(null);
       setMessage('Meal regenerated successfully.');
     } catch (requestError) {
       setError(getErrorMessage(requestError));
@@ -1216,7 +1222,29 @@ function MainApp() {
       ]);
       setNutritionTrends(trends);
       setNutritionSummary(summary);
+      setShoppingList(null);
       setMessage('Meal replaced with selected alternative.');
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    }
+  };
+
+  const deleteMeal = async (mealId: number) => {
+    if (!mealPlan?.id) return;
+    if (!window.confirm('Delete this meal from the plan?')) return;
+
+    clearMessages();
+    try {
+      const result = await authRequest<{ plan: PlannerMealPlan }>('delete', `/meal-planner/${mealPlan.id}/meals/${mealId}`);
+      setMealPlan(result.plan);
+      setShoppingList(null);
+      const [trends, summary] = await Promise.all([
+        authRequest<NutritionTrendsResponse>('get', '/meal-planner/nutrition/trends'),
+        authRequest<NutritionSummaryResponse>('get', `/meal-planner/${mealPlan.id}/nutrition-summary`),
+      ]);
+      setNutritionTrends(trends);
+      setNutritionSummary(summary);
+      setMessage('Meal deleted successfully.');
     } catch (requestError) {
       setError(getErrorMessage(requestError));
     }
@@ -2329,13 +2357,26 @@ function MainApp() {
       { calories: 0, protein: 0, carbs: 0, fats: 0 },
     );
 
-    const targetCalories = preferences.calorie_target || 2000;
-    const progress = Math.min(140, Math.max(0, (totals.calories / targetCalories) * 100));
+    const uniquePlanDays = new Set(
+      (mealPlan?.meals || [])
+        .map((meal) => String(meal.scheduled_time || '').slice(0, 10))
+        .filter(Boolean),
+    ).size;
+    const planDayMultiplier = mealPlan?.duration === 'weekly' ? Math.max(1, uniquePlanDays || 7) : 1;
+
+    const dailyTargetCalories = preferences.calorie_target || 2000;
+    const targetCalories = dailyTargetCalories * planDayMultiplier;
+    const progress = Math.min(140, Math.max(0, (totals.calories / Math.max(1, targetCalories)) * 100));
     const macroTargets = preferences.macronutrient_targets || { protein: 110, carbs: 220, fats: 65 };
+    const macroTargetsForPeriod = {
+      protein: Number(macroTargets.protein || 0) * planDayMultiplier,
+      carbs: Number(macroTargets.carbs || 0) * planDayMultiplier,
+      fats: Number(macroTargets.fats || 0) * planDayMultiplier,
+    };
     const macroProgressRows = [
-      { key: 'protein', label: 'Protein', total: totals.protein, target: Number(macroTargets.protein || 0), color: '#22c55e' },
-      { key: 'carbs', label: 'Carbs', total: totals.carbs, target: Number(macroTargets.carbs || 0), color: '#3b82f6' },
-      { key: 'fats', label: 'Fats', total: totals.fats, target: Number(macroTargets.fats || 0), color: '#f59e0b' },
+      { key: 'protein', label: 'Protein', total: totals.protein, target: macroTargetsForPeriod.protein, color: '#22c55e' },
+      { key: 'carbs', label: 'Carbs', total: totals.carbs, target: macroTargetsForPeriod.carbs, color: '#3b82f6' },
+      { key: 'fats', label: 'Fats', total: totals.fats, target: macroTargetsForPeriod.fats, color: '#f59e0b' },
     ];
     const macroChartData = {
       labels: ['Protein', 'Carbs', 'Fats'],
@@ -2502,7 +2543,9 @@ function MainApp() {
               <div className="progress-bar">
                 <div className="progress-fill" style={{ width: `${Math.min(progress, 100)}%`, background: progress > 110 ? '#ef4444' : progress > 95 ? '#f59e0b' : '#10b981' }} />
               </div>
-              <p className="progress-text">{progress.toFixed(1)}% of calorie target ({targetCalories} kcal)</p>
+              <p className="progress-text">
+                {progress.toFixed(1)}% of {planDayMultiplier > 1 ? `${planDayMultiplier}-day ` : ''}calorie target ({targetCalories} kcal)
+              </p>
             </div>
 
             <div className="nutrition-stats-row">
@@ -2643,6 +2686,7 @@ function MainApp() {
                             <button type="button" className="btn-ghost" onClick={() => { setSwapFromMealId(meal.id); setSwapToMealId(null); }}>🔀 Swap</button>
                             <button type="button" className="btn-ghost" onClick={() => regenerateSingleMeal(meal.id)}>♻ Regenerate meal</button>
                             <button type="button" className="btn-ghost" onClick={() => loadMealShoppingList(meal.id)}>🛒 Meal shopping list</button>
+                            <button type="button" className="btn-ghost" onClick={() => deleteMeal(meal.id)}>🗑 Delete meal</button>
                           </div>
                         </div>
                         );

@@ -103,6 +103,70 @@ export class MealPlannerService {
     return new BadRequestException('AI request failed due to malformed response or invalid parameters.');
   }
 
+  private buildWeeklyStructure(
+    baseDate: string,
+    mealsPerDay: number,
+    preferredTimes: Record<string, string>,
+    seedStructure: any[],
+  ) {
+    const targetMeals = Math.max(1, mealsPerDay);
+    const defaultMeals = ['breakfast', 'lunch', 'dinner', 'snack1', 'snack2'].slice(0, targetMeals);
+    const defaultTimes: Record<string, string> = {
+      breakfast: '08:00:00',
+      lunch: '12:30:00',
+      dinner: '19:00:00',
+      snack1: '16:00:00',
+      snack2: '21:00:00',
+    };
+
+    const uniqueSeedByType = new Map<string, { meal_type: string; name: string }>();
+    for (const item of seedStructure || []) {
+      const type = String(item?.meal_type || '').toLowerCase().trim();
+      if (!type || uniqueSeedByType.has(type)) continue;
+      uniqueSeedByType.set(type, { meal_type: type, name: String(item?.name || type).trim() || type });
+      if (uniqueSeedByType.size >= targetMeals) break;
+    }
+
+    const mealBlueprints = defaultMeals.map((mealType) => uniqueSeedByType.get(mealType) || {
+      meal_type: mealType,
+      name: mealType[0].toUpperCase() + mealType.slice(1),
+    });
+
+    const base = new Date(`${baseDate}T00:00:00.000Z`);
+    if (Number.isNaN(base.getTime())) {
+      return [] as Array<{ meal_type: string; name: string; time: string }>;
+    }
+
+    const resolveTime = (date: string, mealType: string, index: number) => {
+      const preferred = preferredTimes[mealType];
+      if (preferred) {
+        const parsed = new Date(preferred);
+        if (!Number.isNaN(parsed.getTime())) {
+          const hh = String(parsed.getUTCHours()).padStart(2, '0');
+          const mm = String(parsed.getUTCMinutes()).padStart(2, '0');
+          const ss = String(parsed.getUTCSeconds()).padStart(2, '0');
+          return `${date}T${hh}:${mm}:${ss}.000Z`;
+        }
+      }
+      const byType = defaultTimes[mealType] || `${String(8 + index * 3).padStart(2, '0')}:00:00`;
+      return `${date}T${byType}.000Z`;
+    };
+
+    const weekly: Array<{ meal_type: string; name: string; time: string }> = [];
+    for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
+      const dayDate = new Date(base.getTime() + dayOffset * 86400000).toISOString().slice(0, 10);
+      mealBlueprints.forEach((blueprint, index) => {
+        weekly.push({
+          meal_type: blueprint.meal_type,
+          name: blueprint.name,
+          time: resolveTime(dayDate, blueprint.meal_type, index),
+        });
+      });
+    }
+
+    return weekly;
+  }
+
   private async calculateNutritionViaFunctionCalling(ingredients: IngredientInput[], servings: number) {
     if (!Array.isArray(ingredients) || ingredients.length === 0) {
       throw new BadRequestException('Missing parameters for nutrition calculation: ingredients are required');
@@ -176,9 +240,9 @@ export class MealPlannerService {
       return await this.calculateNutrition(args.ingredients, Number(args.servings));
     } catch (error: any) {
       if (error instanceof BadRequestException) {
-        throw error;
+        return this.calculateNutrition(ingredients, servings);
       }
-      throw this.mapGroqError(error);
+      return this.calculateNutrition(ingredients, servings);
     }
   }
 
@@ -223,7 +287,7 @@ export class MealPlannerService {
         : (latestHistoricalSnapshot?.disliked_ingredients || []),
     };
 
-    const recipes = await this.recipeService.searchRecipes({
+    let recipes = await this.recipeService.searchRecipes({
       cuisine: effectivePreferences.cuisine_preferences?.[0],
       dietaryTags: effectivePreferences.dietary_restrictions,
       allergies: effectivePreferences.allergies,
@@ -231,19 +295,33 @@ export class MealPlannerService {
       limit: 24,
     });
 
+    if (!recipes || recipes.length === 0) {
+      recipes = await this.recipeService.findAll();
+    }
+
     const strategy = await this.step1GenerateStrategy({ preferences: effectivePreferences, healthProfile, goals, duration: input.duration });
     const normalizedPreferredTimes = this.normalizePreferredTimesForDate(
       effectivePreferences.preferred_meal_times || {},
       input.date,
     );
 
-    const structure = await this.step2GenerateStructure({
+    const requestedMealsPerDay = input.mealsPerDay || effectivePreferences.meals_per_day || 3;
+
+    let structure = await this.step2GenerateStructure({
       strategy,
-      mealsPerDay: input.mealsPerDay || effectivePreferences.meals_per_day || 3,
+      mealsPerDay: requestedMealsPerDay,
       preferredTimes: normalizedPreferredTimes,
       date: input.date,
       duration: input.duration,
     });
+
+    if (input.duration === 'weekly') {
+      const expectedItems = Math.max(1, requestedMealsPerDay) * 7;
+      if (!Array.isArray(structure) || structure.length < expectedItems) {
+        structure = this.buildWeeklyStructure(input.date, requestedMealsPerDay, normalizedPreferredTimes, structure || []);
+      }
+    }
+
     const generatedMeals = await this.step3GenerateMeals({
       structure,
       recipes,
@@ -258,7 +336,16 @@ export class MealPlannerService {
       meals: generatedMeals,
     });
     const saved = await this.mealPlanRepository.save(plan);
-    const enriched = await this.enrichMealPlanWithRecipeNames(saved);
+
+    const refreshed = await this.mealPlanRepository.findOne({
+      where: { id: saved.id },
+      relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
+    });
+    if (!refreshed) {
+      throw new NotFoundException('Meal plan not found after generation');
+    }
+
+    const enriched = await this.enrichMealPlanWithRecipeNames(refreshed);
 
     return {
       plan: enriched,
@@ -467,7 +554,16 @@ export class MealPlannerService {
     });
 
     const saved = await this.mealPlanRepository.save(restored);
-    const enriched = await this.enrichMealPlanWithRecipeNames(saved);
+
+    const refreshed = await this.mealPlanRepository.findOne({
+      where: { id: saved.id },
+      relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
+    });
+    if (!refreshed) {
+      throw new NotFoundException('Meal plan not found after restore');
+    }
+
+    const enriched = await this.enrichMealPlanWithRecipeNames(refreshed);
     return { restored_from: selected.id, restored_to: enriched.id, plan: enriched };
   }
 
@@ -703,6 +799,7 @@ Return max 3 suggestions.`;
 
     nutrition = nutrition || meal.nutrition || { calories: 0, protein: 0, carbs: 0, fats: 0 };
 
+    meal.name = selected.title;
     meal.recipes = [selected];
     meal.nutrition = nutrition;
     meal.alternatives = candidates.slice(1, 4).map((r: any) => r.id);
@@ -797,6 +894,37 @@ Return max 3 suggestions.`;
     return { meal_plan_id: mealPlanId, meal_id: mealId, scheduled_time: parsedTime.toISOString(), plan: enriched };
   }
 
+  async deleteMealFromPlan(mealPlanId: number, mealId: number, userId: number) {
+    const plan = await this.mealPlanRepository.findOne({
+      where: { id: mealPlanId, user_id: userId },
+      relations: ['meals', 'meals.recipes'],
+    });
+    if (!plan) {
+      throw new NotFoundException('Meal plan not found');
+    }
+
+    const meal = plan.meals.find((item) => item.id === mealId);
+    if (!meal) {
+      throw new NotFoundException('Meal not found in plan');
+    }
+
+    await this.mealRepository.remove(meal);
+
+    const refreshedPlan = await this.mealPlanRepository.findOne({
+      where: { id: mealPlanId, user_id: userId },
+      relations: ['meals', 'meals.recipes', 'meals.recipes.ingredients'],
+    });
+    if (!refreshedPlan) {
+      throw new NotFoundException('Meal plan not found after deletion');
+    }
+
+    (refreshedPlan as any).shopping_list = null;
+    await this.mealPlanRepository.save(refreshedPlan);
+
+    const enriched = await this.enrichMealPlanWithRecipeNames(refreshedPlan);
+    return { meal_plan_id: mealPlanId, deleted_meal_id: mealId, plan: enriched };
+  }
+
   async recalculateNutrition(input: { ingredients: IngredientInput[]; servings: number }) {
     return this.calculateNutritionViaFunctionCalling(input.ingredients, input.servings);
   }
@@ -829,6 +957,7 @@ Return max 3 suggestions.`;
 
     nutrition = nutrition || { calories: 0, protein: 0, carbs: 0, fats: 0 };
 
+    meal.name = selected.title;
     meal.recipes = [selected];
     meal.nutrition = nutrition;
     meal.alternatives = (meal.alternatives || []).filter((id) => id !== recipeId);
@@ -837,6 +966,7 @@ Return max 3 suggestions.`;
 
     const refreshed = await this.mealPlanRepository.findOne({ where: { id: planId }, relations: ['meals', 'meals.recipes'] });
     if (!refreshed) throw new NotFoundException('Meal plan not found');
+
     const enriched = await this.enrichMealPlanWithRecipeNames(refreshed);
     return { meal_plan_id: planId, meal_id: mealId, replaced_with: recipeId, plan: enriched };
   }
@@ -923,11 +1053,101 @@ Return max 3 suggestions.`;
     duration: 'daily' | 'weekly';
   }) {
     const defaultMeals = ['breakfast', 'lunch', 'dinner', 'snack1', 'snack2'].slice(0, Math.max(1, input.mealsPerDay));
+    const defaultTimes: Record<string, string> = {
+      breakfast: '08:00:00',
+      lunch: '12:30:00',
+      dinner: '19:00:00',
+      snack1: '16:00:00',
+      snack2: '21:00:00',
+    };
+
+    const toIsoAtDate = (date: string, mealType: string, fallbackIndex = 0) => {
+      const preferred = input.preferredTimes[mealType];
+      if (preferred) {
+        const parsed = new Date(preferred);
+        if (!Number.isNaN(parsed.getTime())) {
+          const hh = String(parsed.getUTCHours()).padStart(2, '0');
+          const mm = String(parsed.getUTCMinutes()).padStart(2, '0');
+          const ss = String(parsed.getUTCSeconds()).padStart(2, '0');
+          return `${date}T${hh}:${mm}:${ss}.000Z`;
+        }
+      }
+
+      const byMealType = defaultTimes[mealType] || '';
+      if (byMealType) {
+        return `${date}T${byMealType}.000Z`;
+      }
+
+      const hour = String(8 + fallbackIndex * 3).padStart(2, '0');
+      return `${date}T${hour}:00:00.000Z`;
+    };
+
+    const buildWeeklyFallback = () => {
+      const baseDate = new Date(`${input.date}T00:00:00.000Z`);
+      if (Number.isNaN(baseDate.getTime())) {
+        return [] as Array<{ meal_type: string; name: string; time: string }>;
+      }
+
+      const weekly: Array<{ meal_type: string; name: string; time: string }> = [];
+      for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
+        const date = new Date(baseDate.getTime() + dayOffset * 86400000).toISOString().slice(0, 10);
+        defaultMeals.forEach((mealType, mealIndex) => {
+          weekly.push({
+            meal_type: mealType,
+            name: mealType[0].toUpperCase() + mealType.slice(1),
+            time: toIsoAtDate(date, mealType, mealIndex),
+          });
+        });
+      }
+
+      return weekly;
+    };
+
     const fallback = defaultMeals.map((m, i) => ({
       meal_type: m,
       name: m[0].toUpperCase() + m.slice(1),
-      time: input.preferredTimes[m] || new Date(`${input.date}T${8 + i * 3}:00:00.000Z`).toISOString(),
+      time: toIsoAtDate(input.date, m, i),
     }));
+
+    if (input.duration === 'weekly') {
+      const weeklyStructure = buildWeeklyFallback();
+      if (weeklyStructure.length > 0) {
+        return weeklyStructure;
+      }
+    }
+
+    const sanitizeStructure = (items: any[]) => {
+      const seen = new Set<string>();
+      const normalized: Array<{ meal_type: string; name: string; time: string }> = [];
+
+      for (const item of items || []) {
+        const mealType = String(item?.meal_type || '').trim().toLowerCase();
+        const name = String(item?.name || '').trim();
+        const time = String(item?.time || '').trim();
+
+        if (!mealType || !name || !time || seen.has(mealType)) {
+          continue;
+        }
+
+        const parsedTime = new Date(time);
+        if (Number.isNaN(parsedTime.getTime())) {
+          continue;
+        }
+
+        seen.add(mealType);
+        normalized.push({ meal_type: mealType, name, time: parsedTime.toISOString() });
+
+        if (normalized.length >= Math.max(1, input.mealsPerDay)) {
+          break;
+        }
+      }
+
+      if (normalized.length === 0) {
+        return input.duration === 'weekly' ? buildWeeklyFallback() : fallback;
+      }
+
+      return normalized;
+    };
 
     try {
       const prompt = `Create meal structure in JSON array with fields: meal_type,name,time(ISO8601).
@@ -956,7 +1176,7 @@ Strategy: ${JSON.stringify(input.strategy)}`;
       const text = completion.choices[0]?.message?.content || '';
       const parsed = this.extractJson(text);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+        return sanitizeStructure(parsed);
       }
       return fallback;
     } catch {
@@ -1034,7 +1254,7 @@ Strategy: ${JSON.stringify(input.strategy)}`;
       nutrition = nutrition || { calories: 0, protein: 0, carbs: 0, fats: 0 };
 
       meals.push(this.mealRepository.create({
-        name: item.name,
+        name: selected?.title || item.name,
         meal_type: item.meal_type,
         scheduled_time: new Date(item.time),
         recipes: selected ? [selected] : [],

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Req, UseGuards } from '@nestjs/common';
 import { MealPlannerService } from './meal-planner.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { EmailVerifiedGuard } from '../auth/email-verified.guard';
@@ -60,6 +60,15 @@ export class MealPlannerController {
       req.user.id,
       body.scheduled_time,
     );
+  }
+
+  @Delete(':id/meals/:mealId')
+  deleteMeal(
+    @Param('id') id: string,
+    @Param('mealId') mealId: string,
+    @Req() req,
+  ) {
+    return this.mealPlannerService.deleteMealFromPlan(Number(id), Number(mealId), req.user.id);
   }
 
   @Get(':id/versions')
