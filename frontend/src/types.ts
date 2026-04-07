@@ -156,6 +156,7 @@ export interface PlannerMeal {
   meal_type: string;
   scheduled_time: string;
   alternatives?: number[];
+  recipes?: Array<{ id?: number; title: string }>;
   alternatives_expanded?: Array<{ id: number; title: string }>;
   nutrition?: NutritionTotals;
 }

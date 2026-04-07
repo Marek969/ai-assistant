@@ -14,10 +14,10 @@ export const getErrorMessage = (error: unknown): string => {
     if (typeof data === 'string' && data.trim().length > 0) {
       return data;
     }
-    if (Array.isArray(data?.message)) {
+    if (typeof data === 'object' && data && Array.isArray(data.message)) {
       return data.message.join(', ');
     }
-    if (typeof data?.message === 'string') {
+    if (typeof data === 'object' && data && typeof data.message === 'string') {
       return data.message;
     }
     if (typeof error.message === 'string') {

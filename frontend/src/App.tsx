@@ -14,7 +14,7 @@ import {
 import { Bar, Doughnut, Line, Pie } from 'react-chartjs-2';
 import { BrowserRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import './App.css';
-import { api, getErrorMessage, setAuthToken } from './api.ts';
+import { api, getErrorMessage, setAuthToken } from './api';
 import {
   AssistantChartSpec,
   AssistantMessageEntry,
@@ -37,7 +37,7 @@ import {
   ShoppingListResponse,
   SummaryResponse,
   UserPreferences,
-} from './types.ts';
+} from './types';
 
 ChartJS.register(
   CategoryScale,
@@ -798,7 +798,7 @@ function MainApp() {
       }
       setLoginNeedsTwoFactor(false);
       setTwofaToken('');
-      setTokens(data);
+      setTokens(data as AuthTokens);
       setMessage('Logged in successfully.');
       setActiveTab('dashboard');
     } catch (requestError) {
