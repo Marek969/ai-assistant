@@ -9,4 +9,8 @@ export interface AssistantResponse {
   suggestions: string[];
   chart: AssistantChartSpec | null;
   messages: AssistantMessageEntry[];
+  notice?: {
+    code: string;
+    message: string;
+  } | null;
 }

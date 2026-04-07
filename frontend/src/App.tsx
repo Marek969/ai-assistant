@@ -633,7 +633,6 @@ function MainApp() {
       preferenceHistoryResult,
     ].find((entry) => {
       if (entry.status !== 'rejected') return false;
-      // Ignore expected 404 responses for users with no profile data yet.
       const msg = getErrorMessage(entry.reason).toLowerCase();
       return !msg.includes('not found') && !msg.includes('404');
     }) as PromiseRejectedResult | undefined;

@@ -192,7 +192,8 @@ Few-shot examples:
   }
 
   private compactHistory(messages: AssistantMessageEntry[]) {
-    if (messages.length <= 10) {
+    const approximateTokens = messages.reduce((total, entry) => total + Math.ceil(String(entry.content || '').length / 4), 0);
+    if (messages.length <= 10 && approximateTokens <= 1200) {
       return messages;
     }
 
@@ -440,6 +441,10 @@ Few-shot examples:
       return {
         reply: `Hi ${userName}. I could not find a meal plan yet.`,
         chart: null,
+        notice: {
+          code: 'NO_MEAL_PLAN',
+          message: 'No meal plan data is available for the selected period.',
+        },
       };
     }
 
@@ -525,6 +530,10 @@ Few-shot examples:
       return {
         reply: `Hi ${userName}. I could not find a meal plan to analyze yet.`,
         chart: null,
+        notice: {
+          code: 'NO_MEAL_PLAN',
+          message: 'No meal plan data is available for the selected period.',
+        },
       };
     }
 
@@ -703,6 +712,7 @@ Few-shot examples:
         summary: session.summary,
         suggestions: ['I can help with BMI, weight, wellness score, meal plans, recipes, nutrition, and general wellness.'],
         chart: null,
+        notice: null,
         context_state: session.context_state,
       };
     }
@@ -718,6 +728,7 @@ Few-shot examples:
     let chart: AssistantChartSpec | null = null;
     let topic = intent;
     const suggestions: string[] = [];
+    let notice: { code: string; message: string } | null = null;
 
     if (intent === 'health_metrics' || (this.isFollowUp(message) && session.active_topic === 'health_metrics')) {
       reply = this.buildHealthResponse(userName, metricKeys, context, responseMode);
@@ -732,6 +743,7 @@ Few-shot examples:
       const mealPlanResponse = this.buildMealPlanResponse(userName, plan, relativeDate, responseMode);
       reply = mealPlanResponse.reply;
       chart = mealPlanResponse.chart;
+      notice = mealPlanResponse.notice || null;
       suggestions.push('I can summarize the calories and protein in this plan.');
       topic = 'meal_plan';
     } else if (intent === 'recipe') {
@@ -750,6 +762,7 @@ Few-shot examples:
       const nutritionResponse = this.buildNutritionResponse(userName, context, responseMode, message, relativeDate, session);
       reply = nutritionResponse.reply;
       chart = nutritionResponse.chart;
+      notice = nutritionResponse.notice || null;
       suggestions.push('Would you like the same data as a macro breakdown chart?');
       topic = 'nutrition';
     } else if (intent === 'visualization') {
@@ -787,6 +800,7 @@ Few-shot examples:
       summary: this.summarizeHistory(session.messages || []),
       suggestions,
       chart,
+      notice,
       context_state: {
         ...(session.context_state || {}),
         active_topic: topic,
@@ -857,6 +871,7 @@ Few-shot examples:
       summary,
       suggestions: generated.suggestions,
       chart: generated.chart,
+      notice: generated.notice || null,
       messages: compactHistory,
     };
   }

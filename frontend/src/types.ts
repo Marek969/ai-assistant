@@ -111,6 +111,10 @@ export interface AssistantSessionResponse {
   suggestions: string[];
   chart: AssistantChartSpec | null;
   messages: AssistantMessageEntry[];
+  notice?: {
+    code: string;
+    message: string;
+  } | null;
 }
 
 export interface UserPreferences {
