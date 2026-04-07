@@ -419,4 +419,113 @@ describe('AssistantService', () => {
     expect((shifted.suggestions || []).join(' ').toLowerCase()).toContain('sleep');
     expect((shifted.messages || []).length).toBeLessThanOrEqual(10);
   });
+
+  it('returns weekly meal plan without duplicate slot entries from older plan versions', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(new Date('2026-04-07T12:00:00.000Z').getTime());
+
+    mealPlanRepository.find.mockResolvedValue([
+      {
+        id: 21,
+        user_id: 1,
+        date: '2026-04-07',
+        created_at: '2026-04-07T10:00:00.000Z',
+        meals: [
+          {
+            meal_type: 'breakfast',
+            name: 'Boxty Breakfast',
+            scheduled_time: '2026-04-07T08:00:00.000Z',
+            nutrition: { calories: 646 },
+          },
+          {
+            meal_type: 'lunch',
+            name: 'Algerian Kefta (Meatballs)',
+            scheduled_time: '2026-04-07T12:30:00.000Z',
+            nutrition: { calories: 395 },
+          },
+        ],
+      },
+      {
+        id: 20,
+        user_id: 1,
+        date: '2026-04-07',
+        created_at: '2026-04-07T09:00:00.000Z',
+        meals: [
+          {
+            meal_type: 'breakfast',
+            name: 'Breakfast',
+            scheduled_time: '2026-04-07T08:00:00.000Z',
+            nutrition: { calories: 0 },
+          },
+          {
+            meal_type: 'breakfast',
+            name: 'Lunch',
+            scheduled_time: '2026-04-07T08:00:00.000Z',
+            nutrition: { calories: 0 },
+          },
+        ],
+      },
+    ] as never);
+
+    const result = await service.chat(1, 'What is on my meal plan for a week?', 'weekly-dedup');
+
+    expect(result.topic).toBe('meal_plan');
+    expect(result.reply).toContain('Boxty Breakfast');
+    expect(result.reply).not.toContain('breakfast: Lunch (0 kcal)');
+    expect(result.reply).not.toContain('Breakfast (0 kcal)');
+  });
+
+  it('returns meals for today by searching all plans for the requested day', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(new Date('2026-04-07T12:00:00.000Z').getTime());
+
+    mealPlanRepository.findOne.mockResolvedValue({
+      id: 11,
+      user_id: 1,
+      date: '2026-04-06',
+      meals: [
+        {
+          meal_type: 'breakfast',
+          name: 'Old Day Breakfast',
+          scheduled_time: '2026-04-06T08:00:00.000Z',
+          nutrition: { calories: 400 },
+        },
+      ],
+    } as never);
+
+    mealPlanRepository.find.mockResolvedValue([
+      {
+        id: 31,
+        user_id: 1,
+        date: '2026-04-07',
+        created_at: '2026-04-07T10:00:00.000Z',
+        meals: [
+          {
+            meal_type: 'breakfast',
+            name: 'Today Breakfast',
+            scheduled_time: '2026-04-07T08:00:00.000Z',
+            nutrition: { calories: 500 },
+          },
+        ],
+      },
+      {
+        id: 30,
+        user_id: 1,
+        date: '2026-04-06',
+        created_at: '2026-04-06T10:00:00.000Z',
+        meals: [
+          {
+            meal_type: 'breakfast',
+            name: 'Old Day Breakfast',
+            scheduled_time: '2026-04-06T08:00:00.000Z',
+            nutrition: { calories: 400 },
+          },
+        ],
+      },
+    ] as never);
+
+    const result = await service.chat(1, 'What is on my meal plan today?', 'daily-selection');
+
+    expect(result.topic).toBe('meal_plan');
+    expect(result.reply).toContain('Today Breakfast');
+    expect(result.reply).not.toContain('Old Day Breakfast');
+  });
 });

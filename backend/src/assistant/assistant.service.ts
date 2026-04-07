@@ -144,6 +144,43 @@ Few-shot examples:
     return null;
   }
 
+  private toDate(value: any): Date | null {
+    if (!value) return null;
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime()) ? null : value;
+    }
+    const parsed = new Date(String(value));
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  private getIsoDate(value: any): string | null {
+    if (!value) return null;
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      return value;
+    }
+    const parsed = this.toDate(value);
+    return parsed ? parsed.toISOString().slice(0, 10) : null;
+  }
+
+  private getIsoMinute(value: any): string {
+    const parsed = this.toDate(value);
+    return parsed ? parsed.toISOString().slice(0, 16) : '';
+  }
+
+  private getRelativeIsoDate(relativeDate: string): string {
+    const shift = relativeDate === 'tomorrow' ? 86400000 : 0;
+    return new Date(Date.now() + shift).toISOString().slice(0, 10);
+  }
+
+  private getDayLabel(isoDate: string): string {
+    const [year, month, day] = isoDate.split('-').map((value) => Number(value));
+    return new Date(Date.UTC(year, month - 1, day, 12)).toLocaleDateString(undefined, {
+      weekday: 'long',
+      month: 'short',
+      day: 'numeric',
+    });
+  }
+
   private isChartDescriptionRequest(message: string) {
     const lower = message.toLowerCase();
     return /(describe|interpret|explain).*(chart|graph|trend)|from the chart|what does (it|that) show/.test(lower);
@@ -517,42 +554,83 @@ Few-shot examples:
 
     if (targetDate === 'week' || targetDate === 'month') {
       const windowDays = targetDate === 'week' ? 7 : 30;
-      const today = new Date();
-      const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
-      const end = new Date(start.getTime() + (windowDays - 1) * 86400000);
+      const startDateKey = this.getRelativeIsoDate('today');
+      const windowDateKeys = Array.from({ length: windowDays }, (_, index) => {
+        const date = new Date(`${startDateKey}T00:00:00.000Z`);
+        date.setUTCDate(date.getUTCDate() + index);
+        return date.toISOString().slice(0, 10);
+      });
 
-      const inWindowMeals = plans
-        .flatMap((plan) => plan.meals || [])
+      const scopedMeals: any[] = [];
+      for (const dateKey of windowDateKeys) {
+        const sourcePlan = plans.find((plan) =>
+          (plan.meals || []).some((meal: any) => this.getIsoDate(meal.scheduled_time) === dateKey),
+        );
+        if (!sourcePlan) continue;
+
+        const dailyMeals = (sourcePlan.meals || []).filter((meal: any) => this.getIsoDate(meal.scheduled_time) === dateKey);
+        const perType = new Map<string, any>();
+        for (const meal of dailyMeals) {
+          const typeKey = String(meal.meal_type || '').toLowerCase();
+          if (!perType.has(typeKey)) {
+            perType.set(typeKey, meal);
+          }
+        }
+        scopedMeals.push(...Array.from(perType.values()));
+      }
+
+      const fallbackMeals = (latestPlan?.meals || [])
         .filter((meal: any) => {
-          const mealDate = new Date(String(meal.scheduled_time || ''));
-          if (Number.isNaN(mealDate.getTime())) return false;
-          const day = new Date(Date.UTC(mealDate.getUTCFullYear(), mealDate.getUTCMonth(), mealDate.getUTCDate()));
-          return day.getTime() >= start.getTime() && day.getTime() <= end.getTime();
-        });
+          const mealDate = this.getIsoDate(meal.scheduled_time);
+          return mealDate ? windowDateKeys.includes(mealDate) : false;
+        })
+        .sort((a: any, b: any) => this.getIsoMinute(a.scheduled_time).localeCompare(this.getIsoMinute(b.scheduled_time)));
 
-      // Fallback to latest historical window if forward-looking window has no data.
-      const fallbackMeals = plans
-        .flatMap((plan) => plan.meals || [])
-        .slice(0)
-        .sort((a: any, b: any) => new Date(a.scheduled_time).getTime() - new Date(b.scheduled_time).getTime())
-        .slice(-windowDays * 5);
-
-      const scopedMeals = inWindowMeals.length > 0 ? inWindowMeals : fallbackMeals;
       return {
         ...(latestPlan || {}),
-        meals: scopedMeals,
+        meals: scopedMeals.length > 0 ? scopedMeals : fallbackMeals,
       };
     }
 
     const resolvedDate = targetDate === 'today'
-      ? new Date().toISOString().slice(0, 10)
+      ? this.getRelativeIsoDate('today')
       : targetDate === 'tomorrow'
-        ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+        ? this.getRelativeIsoDate('tomorrow')
         : targetDate;
 
+    // For single-day queries (today/tomorrow), filter meals to just that day
+    if (targetDate === 'today' || targetDate === 'tomorrow') {
+      const sourcePlan = plans.find((plan) =>
+        (plan.meals || []).some((meal: any) => this.getIsoDate(meal.scheduled_time) === resolvedDate),
+      );
+
+      const dayMealsRaw = (sourcePlan?.meals || []).filter((meal: any) => this.getIsoDate(meal.scheduled_time) === resolvedDate);
+      const dayByType = new Map<string, any>();
+      for (const meal of dayMealsRaw) {
+        const typeKey = String(meal.meal_type || '').toLowerCase();
+        if (!dayByType.has(typeKey)) {
+          dayByType.set(typeKey, meal);
+        }
+      }
+      const dayMeals = Array.from(dayByType.values())
+        .sort((a: any, b: any) => this.getIsoMinute(a.scheduled_time).localeCompare(this.getIsoMinute(b.scheduled_time)));
+
+      if (dayMeals.length > 0) {
+        return {
+          ...(sourcePlan || latestPlan || {}),
+          meals: dayMeals,
+        };
+      }
+
+      return {
+        ...(sourcePlan || latestPlan || {}),
+        meals: [],
+      };
+    }
+
     const matchingPlan = plans.find((plan) => {
-      const planDate = String(plan.date || '').slice(0, 10);
-      const mealDate = (plan.meals || []).some((meal: any) => String(meal.scheduled_time || '').slice(0, 10) === resolvedDate);
+      const planDate = this.getIsoDate(plan.date);
+      const mealDate = (plan.meals || []).some((meal: any) => this.getIsoDate(meal.scheduled_time) === resolvedDate);
       return planDate === resolvedDate || mealDate;
     });
 
@@ -561,12 +639,13 @@ Few-shot examples:
 
   private formatMealsByDay(plan: any, focusDate?: string | null) {
     const meals = [...(plan?.meals || [])]
-      .filter((meal) => !focusDate || String(meal.scheduled_time || '').slice(0, 10) === focusDate || String(plan?.date || '').slice(0, 10) === focusDate)
+      .filter((meal) => !focusDate || this.getIsoDate(meal.scheduled_time) === focusDate)
       .sort((left, right) => new Date(left.scheduled_time).getTime() - new Date(right.scheduled_time).getTime());
     const grouped = new Map<string, any[]>();
 
     for (const meal of meals) {
-      const dayKey = String(meal.scheduled_time).slice(0, 10);
+      const dayKey = this.getIsoDate(meal.scheduled_time);
+      if (!dayKey) continue;
       if (!grouped.has(dayKey)) {
         grouped.set(dayKey, []);
       }
@@ -592,9 +671,25 @@ Few-shot examples:
     }
 
     const focusLabel = relativeDate === 'tomorrow' ? 'tomorrow' : relativeDate === 'week' ? 'the week' : relativeDate === 'month' ? 'the month' : 'today';
+    const focusDate = relativeDate === 'today' || relativeDate === 'tomorrow'
+      ? this.getRelativeIsoDate(relativeDate)
+      : null;
+    const groupedDays = this.formatMealsByDay(plan, focusDate);
+
+    if (groupedDays.length === 0) {
+      return {
+        reply: `Hi ${userName}. I could not find meal entries for ${focusLabel}.`,
+        chart: null,
+        notice: {
+          code: 'NO_MEALS_FOR_DATE',
+          message: `No meal plan entries are available for ${focusLabel}.`,
+        },
+      };
+    }
+
     const lines = [`Hi ${userName}. Here is your meal plan for ${focusLabel}.`, ''];
-    for (const day of this.formatMealsByDay(plan, relativeDate === 'today' || relativeDate === 'tomorrow' ? new Date(Date.now() + (relativeDate === 'tomorrow' ? 86400000 : 0)).toISOString().slice(0, 10) : null)) {
-      const dayLabel = new Date(day.dayKey).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+    for (const day of groupedDays) {
+      const dayLabel = this.getDayLabel(day.dayKey);
       lines.push(`**${dayLabel}**`);
       for (const meal of day.entries) {
         const time = new Date(meal.scheduled_time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -617,9 +712,8 @@ Few-shot examples:
     const lower = message.toLowerCase();
     const plan = context.latestPlan;
     const preferredMealType = lower.includes('lunch') ? 'lunch' : lower.includes('breakfast') ? 'breakfast' : 'dinner';
-    const today = new Date();
-    const targetDate = new Date(today.getTime() + (lower.includes('tomorrow') ? 86400000 : 0)).toISOString().slice(0, 10);
-    const dateFilteredMeals = (plan?.meals || []).filter((item: any) => String(item.scheduled_time || '').slice(0, 10) === targetDate);
+    const targetDate = this.getRelativeIsoDate(lower.includes('tomorrow') ? 'tomorrow' : 'today');
+    const dateFilteredMeals = (plan?.meals || []).filter((item: any) => this.getIsoDate(item.scheduled_time) === targetDate);
     const mealPool = dateFilteredMeals.length > 0 ? dateFilteredMeals : (plan?.meals || []);
     const meal = mealPool.find((item: any) => String(item.meal_type || '').toLowerCase().includes(preferredMealType)) || mealPool[0];
 
@@ -685,14 +779,14 @@ Few-shot examples:
     const inferredMealType = this.isFollowUp(message) ? (session.context_state?.last_meal_type || null) : null;
     const targetMealType = explicitMealType || inferredMealType;
     const targetDate = relativeDate === 'tomorrow'
-      ? new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+      ? this.getRelativeIsoDate('tomorrow')
       : relativeDate === 'today'
-        ? new Date().toISOString().slice(0, 10)
+        ? this.getRelativeIsoDate('today')
         : null;
 
     const scopedMeals = (plan.meals || []).filter((meal: any) => {
       const byType = targetMealType ? String(meal.meal_type || '').toLowerCase().includes(targetMealType) : true;
-      const byDate = targetDate ? String(meal.scheduled_time || '').slice(0, 10) === targetDate : true;
+      const byDate = targetDate ? this.getIsoDate(meal.scheduled_time) === targetDate : true;
       return byType && byDate;
     });
     const mealsForTotals = scopedMeals.length > 0 ? scopedMeals : (plan.meals || []);

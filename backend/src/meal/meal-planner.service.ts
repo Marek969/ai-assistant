@@ -82,6 +82,26 @@ export class MealPlannerService {
     return normalized;
   }
 
+  private normalizeDietaryTags(tags: string[] = []) {
+    return Array.from(
+      new Set(
+        (tags || [])
+          .map((value) => String(value || '').trim().toLowerCase().replace(/_/g, '-').replace(/\s+/g, '-'))
+          .filter(Boolean),
+      ),
+    );
+  }
+
+  private normalizeIngredientTerms(values: string[] = []) {
+    return Array.from(
+      new Set(
+        (values || [])
+          .map((value) => String(value || '').trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' '))
+          .filter(Boolean),
+      ),
+    );
+  }
+
   private mapGroqError(error: any) {
     const status = Number(error?.status || error?.response?.status || 0);
     const code = String(error?.code || error?.name || '').toLowerCase();
@@ -287,16 +307,29 @@ export class MealPlannerService {
         : (latestHistoricalSnapshot?.disliked_ingredients || []),
     };
 
+    const normalizedDietaryRestrictions = this.normalizeDietaryTags(effectivePreferences.dietary_restrictions || []);
+    const normalizedAllergies = this.normalizeIngredientTerms(effectivePreferences.allergies || []);
+    const normalizedDisliked = this.normalizeIngredientTerms(effectivePreferences.disliked_ingredients || []);
+
     let recipes = await this.recipeService.searchRecipes({
       cuisine: effectivePreferences.cuisine_preferences?.[0],
-      dietaryTags: effectivePreferences.dietary_restrictions,
-      allergies: effectivePreferences.allergies,
-      dislikedIngredients: effectivePreferences.disliked_ingredients,
+      dietaryTags: normalizedDietaryRestrictions,
+      allergies: normalizedAllergies,
+      dislikedIngredients: normalizedDisliked,
       limit: 24,
     });
 
     if (!recipes || recipes.length === 0) {
-      recipes = await this.recipeService.findAll();
+      recipes = await this.recipeService.searchRecipes({
+        dietaryTags: normalizedDietaryRestrictions,
+        allergies: normalizedAllergies,
+        dislikedIngredients: normalizedDisliked,
+        limit: 24,
+      });
+    }
+
+    if (!recipes || recipes.length === 0) {
+      throw new BadRequestException('No recipes match the selected dietary restrictions and allergies. Please adjust filters.');
     }
 
     const strategy = await this.step1GenerateStrategy({ preferences: effectivePreferences, healthProfile, goals, duration: input.duration });
@@ -770,11 +803,14 @@ Return max 3 suggestions.`;
     if (!meal) throw new NotFoundException('Meal not found in plan');
 
     const preferences = await this.userService.getUserPreferences(plan.user_id);
+    const normalizedDietaryRestrictions = this.normalizeDietaryTags(preferences.dietary_restrictions || []);
+    const normalizedAllergies = this.normalizeIngredientTerms(preferences.allergies || []);
+    const normalizedDisliked = this.normalizeIngredientTerms(preferences.disliked_ingredients || []);
     const recipes = await this.recipeService.searchRecipes({
       cuisine: preferences.cuisine_preferences?.[0],
-      dietaryTags: preferences.dietary_restrictions,
-      allergies: preferences.allergies,
-      dislikedIngredients: preferences.disliked_ingredients,
+      dietaryTags: normalizedDietaryRestrictions,
+      allergies: normalizedAllergies,
+      dislikedIngredients: normalizedDisliked,
       limit: 24,
     });
 
