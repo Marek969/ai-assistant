@@ -133,7 +133,8 @@ export class RecipeService {
     }
 
     if (filters.dietaryTags?.length) {
-      qb.andWhere('recipe.dietary_tags && :dietaryTags', { dietaryTags: filters.dietaryTags });
+      // All selected dietary tags must be present in recipe.dietary_tags.
+      qb.andWhere('recipe.dietary_tags @> :dietaryTags', { dietaryTags: filters.dietaryTags });
     }
 
     if (filters.maxTime) {

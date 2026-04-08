@@ -314,8 +314,11 @@ Few-shot examples:
     }
 
     if (intent === 'meal_plan' || intent === 'recipe') {
-      const latestPlan = await this.getLatestPlan(userId);
-      return { ...base, latestPlan };
+      const [latestPlan, preferences] = await Promise.all([
+        this.getLatestPlan(userId),
+        this.userService.getUserPreferences(userId).catch(() => null),
+      ]);
+      return { ...base, latestPlan, preferences };
     }
 
     if (intent === 'nutrition') {
@@ -658,7 +661,7 @@ Few-shot examples:
     }));
   }
 
-  private buildMealPlanResponse(userName: string, plan: any, relativeDate: string | null, mode: AssistantResponseMode) {
+  private buildMealPlanResponse(userName: string, plan: any, relativeDate: string | null, mode: AssistantResponseMode, timezone?: string | null) {
     if (!plan) {
       return {
         reply: `Hi ${userName}. I could not find a meal plan yet.`,
@@ -692,7 +695,11 @@ Few-shot examples:
       const dayLabel = this.getDayLabel(day.dayKey);
       lines.push(`**${dayLabel}**`);
       for (const meal of day.entries) {
-        const time = new Date(meal.scheduled_time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        const time = new Date(meal.scheduled_time).toLocaleTimeString(undefined, {
+          hour: '2-digit',
+          minute: '2-digit',
+          timeZone: timezone || 'UTC',
+        });
         lines.push(`- **${time}** ${meal.meal_type}: ${meal.name} (${Number(meal.nutrition?.calories || 0).toFixed(0)} kcal)`);
       }
       lines.push('');
@@ -983,7 +990,7 @@ Few-shot examples:
       topic = 'progress';
     } else if (intent === 'meal_plan') {
       const plan = await this.pickMealPlanForDate(userId, relativeDate, context.latestPlan);
-      const mealPlanResponse = this.buildMealPlanResponse(userName, plan, relativeDate, responseMode);
+      const mealPlanResponse = this.buildMealPlanResponse(userName, plan, relativeDate, responseMode, context.preferences?.timezone || null);
       reply = mealPlanResponse.reply;
       chart = mealPlanResponse.chart;
       notice = mealPlanResponse.notice || null;

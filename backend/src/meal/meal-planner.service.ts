@@ -359,6 +359,7 @@ export class MealPlannerService {
       structure,
       recipes,
       macroTargets: effectivePreferences.macronutrient_targets as MacroTargets | null,
+      calorieTarget: Number(effectivePreferences.calorie_target || 2000),
     });
 
     const plan = this.mealPlanRepository.create({
@@ -607,28 +608,51 @@ export class MealPlannerService {
     const plans = await this.mealPlanRepository.find({
       where: { user_id: userId },
       relations: ['meals'],
-      order: { date: 'ASC' },
+      order: { created_at: 'DESC' },
     });
 
-    const byDate = new Map<string, DailyNutritionRow & { createdAtMs: number }>();
+    // Keep the newest meal per date+time+meal_type slot across all plan versions,
+    // then aggregate calories by actual scheduled date.
+    const slotMap = new Map<string, { date: string; calories: number }>();
+
     for (const plan of plans) {
-      const calories = (plan.meals || []).reduce((sum, meal) => sum + Number(meal.nutrition?.calories || 0), 0);
-      const existing = byDate.get(plan.date);
-      const createdAtMs = new Date(plan.created_at).getTime();
-      if (!existing || createdAtMs > existing.createdAtMs) {
-        byDate.set(plan.date, {
-          date: plan.date,
-          calories: Number(calories.toFixed(1)),
-          targetCalories,
-          delta: Number((calories - targetCalories).toFixed(1)),
-          createdAtMs,
-        });
+      for (const meal of plan.meals || []) {
+        const mealDate = new Date(meal.scheduled_time as any);
+        const dateKey = Number.isNaN(mealDate.getTime())
+          ? String(plan.date || '').slice(0, 10)
+          : mealDate.toISOString().slice(0, 10);
+
+        if (!dateKey) continue;
+
+        const minuteKey = Number.isNaN(mealDate.getTime())
+          ? String(meal.scheduled_time || '').slice(0, 16)
+          : mealDate.toISOString().slice(0, 16);
+        const mealType = String(meal.meal_type || '').toLowerCase();
+        const slotKey = `${dateKey}-${minuteKey}-${mealType}`;
+
+        // Plans are iterated newest first, so first seen slot wins.
+        if (!slotMap.has(slotKey)) {
+          slotMap.set(slotKey, {
+            date: dateKey,
+            calories: Number(meal.nutrition?.calories || 0),
+          });
+        }
       }
     }
 
-    const daily = Array.from(byDate.values())
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .map(({ createdAtMs: _createdAtMs, ...rest }) => rest);
+    const caloriesByDate = new Map<string, number>();
+    for (const row of slotMap.values()) {
+      caloriesByDate.set(row.date, Number((Number(caloriesByDate.get(row.date) || 0) + row.calories).toFixed(1)));
+    }
+
+    const daily: DailyNutritionRow[] = Array.from(caloriesByDate.entries())
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([date, calories]) => ({
+        date,
+        calories,
+        targetCalories,
+        delta: Number((calories - targetCalories).toFixed(1)),
+      }));
     const weekly = daily.slice(-7);
     const monthly = daily.slice(-30);
 
@@ -1266,15 +1290,61 @@ Strategy: ${JSON.stringify(input.strategy)}`;
     return calories < 30 || macrosSum <= 1;
   }
 
-  private async step3GenerateMeals(input: { structure: any[]; recipes: any[]; macroTargets: MacroTargets | null }) {
+  private async step3GenerateMeals(input: { structure: any[]; recipes: any[]; macroTargets: MacroTargets | null; calorieTarget: number }) {
     const meals: Meal[] = [];
     const usedRecipeIds = new Set<number>();
+    const itemsPerDay = new Map<string, number>();
+    const titleUsageCount = new Map<string, number>();
+    const lastTitleByMealType = new Map<string, string>();
+
+    for (const item of input.structure || []) {
+      const dayKey = String(item?.time || '').slice(0, 10);
+      itemsPerDay.set(dayKey, Number(itemsPerDay.get(dayKey) || 0) + 1);
+    }
 
     for (const item of input.structure) {
       const ragCandidates = this.selectRagCandidates(input.recipes, `${item.meal_type} ${item.name}`);
-      const selected = ragCandidates.find((candidate: any) => !usedRecipeIds.has(candidate.id)) || ragCandidates[0];
+      const dayKey = String(item?.time || '').slice(0, 10);
+      const dailyMealCount = Number(itemsPerDay.get(dayKey) || 3);
+      const mealCalorieTarget = Math.max(250, Number((input.calorieTarget || 2000) / Math.max(1, dailyMealCount)));
+      const mealTypeKey = String(item?.meal_type || '').toLowerCase();
+      const previousTitleForType = String(lastTitleByMealType.get(mealTypeKey) || '').toLowerCase();
+      const calorieCeiling = mealCalorieTarget * 1.25;
+
+      const scoredCandidates = ragCandidates.map((candidate: any) => {
+        const nutrition = this.getRecipeFallbackNutrition(candidate);
+        const calories = Number(nutrition?.calories || 0);
+        const normalizedTitle = String(candidate?.title || '').trim().toLowerCase();
+
+        const usagePenalty = Number(titleUsageCount.get(normalizedTitle) || 0) * 450;
+        const repetitionPenalty = previousTitleForType && normalizedTitle === previousTitleForType ? 900 : 0;
+        const caloriePenalty = calories > 0
+          ? (calories > calorieCeiling
+              ? (calories - calorieCeiling) * 3.0
+              : Math.abs(calories - mealCalorieTarget) * 0.5)
+          : 1200;
+        const usedPenalty = usedRecipeIds.has(candidate.id) ? 350 : 0;
+
+        return {
+          candidate,
+          calories,
+          score: caloriePenalty + usedPenalty + usagePenalty + repetitionPenalty,
+        };
+      });
+
+      const withinCalorieCandidates = scoredCandidates.filter((entry: any) => entry.calories > 0 && entry.calories <= calorieCeiling);
+      const rankedCandidates = (withinCalorieCandidates.length > 0 ? withinCalorieCandidates : scoredCandidates)
+        .sort((a: any, b: any) => a.score - b.score);
+
+      const selected = rankedCandidates[0]?.candidate || ragCandidates.find((candidate: any) => !usedRecipeIds.has(candidate.id)) || ragCandidates[0];
       if (selected?.id) {
         usedRecipeIds.add(selected.id);
+      }
+
+      const selectedTitle = String(selected?.title || '').trim().toLowerCase();
+      if (selectedTitle) {
+        titleUsageCount.set(selectedTitle, Number(titleUsageCount.get(selectedTitle) || 0) + 1);
+        lastTitleByMealType.set(mealTypeKey, selectedTitle);
       }
 
       const ingredients = this.buildIngredientInputs(selected);
@@ -1288,6 +1358,19 @@ Strategy: ${JSON.stringify(input.strategy)}`;
       }
 
       nutrition = nutrition || { calories: 0, protein: 0, carbs: 0, fats: 0 };
+
+      // If a selected meal is significantly above the per-meal target, scale portion-based nutrition.
+      const selectedCalories = Number(nutrition?.calories || 0);
+      const hardCap = mealCalorieTarget * 1.15;
+      if (selectedCalories > hardCap && selectedCalories > 0) {
+        const ratio = hardCap / selectedCalories;
+        nutrition = {
+          calories: Number((selectedCalories * ratio).toFixed(1)),
+          protein: Number((Number(nutrition.protein || 0) * ratio).toFixed(1)),
+          carbs: Number((Number(nutrition.carbs || 0) * ratio).toFixed(1)),
+          fats: Number((Number(nutrition.fats || 0) * ratio).toFixed(1)),
+        };
+      }
 
       meals.push(this.mealRepository.create({
         name: selected?.title || item.name,

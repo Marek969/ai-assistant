@@ -112,6 +112,8 @@ const allergyOptions = [
   'lactose',
 ];
 
+const browserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
 const toDateTimeLocalValue = (value: string) => {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) {
@@ -457,7 +459,7 @@ function MainApp() {
     allergies: [],
     cuisine_preferences: [],
     meals_per_day: 3,
-    timezone: 'UTC',
+    timezone: browserTimeZone,
     calorie_target: 2000,
     macronutrient_targets: { protein: 110, carbs: 220, fats: 65 },
   });
@@ -657,7 +659,13 @@ function MainApp() {
       setChartData(chartResult.value);
     }
     if (preferencesResult.status === 'fulfilled') {
-      setPreferences(preferencesResult.value);
+      const serverPreferences = preferencesResult.value;
+      setPreferences({
+        ...serverPreferences,
+        timezone: (!serverPreferences.timezone || serverPreferences.timezone === 'UTC')
+          ? browserTimeZone
+          : serverPreferences.timezone,
+      });
     }
     if (insightsResult.status === 'fulfilled') {
       setInsights(insightsResult.value || []);
@@ -908,7 +916,7 @@ function MainApp() {
       allergies: [],
       cuisine_preferences: [],
       meals_per_day: 3,
-      timezone: 'UTC',
+      timezone: browserTimeZone,
       calorie_target: 2000,
       macronutrient_targets: { protein: 110, carbs: 220, fats: 65 },
     }));
@@ -976,10 +984,18 @@ function MainApp() {
 
     clearMessages();
     try {
+      const normalizedPreferences: UserPreferences = {
+        ...preferences,
+        timezone: (!preferences.timezone || preferences.timezone === 'UTC') ? browserTimeZone : preferences.timezone,
+      };
+
+      await authRequest('put', '/user/preferences', normalizedPreferences);
+      setPreferences(normalizedPreferences);
+
       const result = await authRequest<{ plan: PlannerMealPlan }>('post', '/meal-planner/generate', {
         duration: plannerDuration,
         date: plannerDate,
-        mealsPerDay: preferences.meals_per_day || 3,
+        mealsPerDay: normalizedPreferences.meals_per_day || 3,
       });
       setMealPlan(result.plan);
       setSwapFromMealId(null);
