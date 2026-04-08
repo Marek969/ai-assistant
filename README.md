@@ -23,6 +23,40 @@ Built with modern, production-ready tech:
 - Docker Engine or Docker Desktop
 - Docker Compose
 
+### Environment (.env)
+
+Create your local env file:
+
+```bash
+cp .env.example .env
+```
+
+Minimum variables to run locally:
+- `DB_USER`, `DB_PASSWORD`, `DB_NAME` (PostgreSQL credentials)
+- `JWT_SECRET` (any strong random string)
+- `DATA_ENCRYPTION_KEY` (exactly 32 characters)
+- `FRONTEND_URL`, `BACKEND_URL` (defaults: `http://localhost:3000`, `http://localhost:3001`)
+
+Recommended way to generate secrets:
+
+```bash
+# JWT secret
+openssl rand -base64 48
+
+# 32-character encryption key
+openssl rand -hex 16
+```
+
+API/OAuth keys (optional, only if you use these features):
+- `GROQ_API_KEY` -> Groq Console -> API Keys
+- `SENDGRID_API_KEY`, `MAIL_FROM_EMAIL` -> SendGrid -> Settings -> API Keys (sender email must be verified)
+- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` -> GitHub Developer Settings -> OAuth Apps
+- `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET` -> Discord Developer Portal -> Applications
+
+Notes:
+- If `GROQ_API_KEY` is empty, AI-generated parts may be limited or use deterministic fallbacks.
+- Keep `EXPOSE_DEV_AUTH_TOKENS=false` unless you explicitly need debug token output.
+
 ### Option 1: One-Command Startup (Recommended)
 
 ```bash
@@ -198,31 +232,3 @@ The assistant understands both simple and specific questions:
 - Switch between "concise" and "detailed" modes for different levels of detail
 - Ask follow-up questions — the assistant remembers context
 
-## Testing
-
-### Run the Full Test Suite
-
-```bash
-cd backend
-npm test -- assistant.service.spec.ts --runInBand
-```
-
-This verifies that the assistant correctly:
-- ✓ Validates input and rejects malformed messages
-- ✓ Handles multi-metric health questions
-- ✓ Interprets progress over different time periods
-- ✓ Maintains context across multiple back-and-forth messages
-- ✓ Explains charts and recommends visualizations
-- ✓ Blocks unsafe or privacy-sensitive requests
-- ✓ Handles missing data gracefully
-- ✓ Compresses long conversations while keeping important context
-- ✓ Switches topics when needed
-
-**Expected result:** 16 tests PASS in ~4 seconds
-
-### Quick Verification
-
-1. Open http://localhost:3000
-2. Try a health question: "What is my current BMI?"
-3. Ask a follow-up: "Show me a chart"
-4. Try a meal plan question: "What's on my menu today?"
