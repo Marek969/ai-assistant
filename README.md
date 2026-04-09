@@ -231,4 +231,3 @@ The assistant understands both simple and specific questions:
 - Say "show me a chart" to visualize trends
 - Switch between "concise" and "detailed" modes for different levels of detail
 - Ask follow-up questions — the assistant remembers context
-
